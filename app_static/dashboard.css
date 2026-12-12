@@ -496,10 +496,29 @@
   font-size: var(--text-xs);
 }
 
-.table-search-input {
+.table-search-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
   min-width: 180px;
   flex: 1 1 180px;
   max-width: 280px;
+}
+
+.table-search-input {
+  width: 100%;
+  padding-right: 30px;
+}
+
+.table-search-kbd {
+  position: absolute;
+  right: 7px;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+.table-search-wrap:focus-within .table-search-kbd {
+  opacity: 0;
 }
 
 .table-search-input::placeholder {

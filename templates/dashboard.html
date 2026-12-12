@@ -51,6 +51,7 @@ __OPS_TOPBAR__
         <button id="detailRefreshBtn" class="ops-btn" type="button" aria-label="手动刷新账户详情">
           <svg class="ops-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/><path d="M13.5 2.5v3h-3"/></svg>
           <span class="btn-label">刷新</span>
+          <kbd class="ops-kbd" aria-hidden="true">R</kbd>
         </button>
       </div>
     </section>
@@ -235,7 +236,10 @@ __OPS_TOPBAR__
       <div class="activity-view" id="activity-events" role="tabpanel" aria-labelledby="tab-events" hidden>
         <search class="table-filter-bar" aria-label="筛选订单事件">
           <label class="sr-only" for="eventSearchInput">按交易对筛选</label>
-          <input id="eventSearchInput" class="table-search-input" type="search" placeholder="筛选交易对（按 / 快速聚焦）" />
+          <span class="table-search-wrap">
+            <input id="eventSearchInput" class="table-search-input" type="search" placeholder="按交易对筛选，如 BTCUSDT" aria-keyshortcuts="/" />
+            <kbd class="ops-kbd table-search-kbd" aria-hidden="true">/</kbd>
+          </span>
           <label class="sr-only" for="eventStatusSelect">按状态筛选</label>
           <select id="eventStatusSelect" class="table-filter-select" aria-label="按订单状态筛选">
             <option value="ALL">全部状态</option>

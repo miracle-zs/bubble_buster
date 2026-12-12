@@ -400,6 +400,22 @@ summary {
   background: var(--surface-hover);
 }
 
+.ops-nav-icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  opacity: 0.78;
+}
+
+.ops-nav-link:hover .ops-nav-icon,
+.ops-nav-link[aria-current="page"] .ops-nav-icon {
+  opacity: 1;
+}
+
+.ops-nav-link[aria-current="page"] .ops-nav-icon {
+  color: var(--accent-text);
+}
+
 .ops-nav-link[aria-current="page"] {
   color: var(--text);
   background: var(--accent-bg);
@@ -481,6 +497,32 @@ summary {
 
 .ops-btn[aria-busy="true"] {
   min-width: 78px;
+}
+
+.ops-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-inset);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.ops-btn:hover .ops-kbd {
+  color: var(--text-secondary);
+}
+
+.ops-btn[aria-busy="true"] .ops-kbd {
+  display: none;
 }
 
 @media (prefers-reduced-motion: no-preference) {
@@ -641,6 +683,7 @@ summary {
   appearance: none;
   display: inline-flex;
   align-items: center;
+  gap: 4px;
   min-height: 24px;
   padding: 0;
   border: 0;
@@ -651,6 +694,24 @@ summary {
   font: inherit;
   text-align: left;
   cursor: help;
+}
+
+.ops-term:not(.entry-progress-strategy-badge)::after {
+  content: "?";
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.625rem;
+  font-weight: 700;
+  line-height: 1;
+  flex-shrink: 0;
+  transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
 }
 
 .ops-term.entry-progress-strategy-badge {
@@ -744,6 +805,12 @@ summary {
 .ops-term.is-tip-open {
   color: var(--text-secondary);
   border-bottom-color: var(--accent);
+}
+
+.ops-term:not(.entry-progress-strategy-badge):is(:hover, :focus-visible, .is-tip-open)::after {
+  border-color: var(--accent-border);
+  background: var(--accent-bg);
+  color: var(--accent-text);
 }
 
 .ops-tooltip-portal {
@@ -1161,6 +1228,9 @@ summary {
     min-height: var(--target-size);
     padding: 6px 12px;
   }
+  .ops-kbd {
+    display: none;
+  }
 }
 
 @media (pointer: coarse) {
@@ -1174,6 +1244,9 @@ summary {
   .ops-term.entry-progress-strategy-badge {
     min-height: var(--target-size);
     padding: 6px 12px;
+  }
+  .ops-kbd {
+    display: none;
   }
 }
 
