@@ -1,4 +1,5 @@
 import unittest
+from concurrent.futures import Future
 from datetime import datetime, timedelta, timezone
 from threading import Event, Thread
 from unittest.mock import MagicMock
@@ -380,6 +381,7 @@ class RuntimeServiceTest(unittest.TestCase):
         self.assertFalse(service._entry_futures)
         entries = [c for c in coordinator.step.call_args_list if c.kwargs.get("action") == "entry"]
         self.assertEqual(len(entries), 1)
+        coordinator.recover_unknown_attempts.assert_not_called()
 
     def test_single_account_real_coordinator_entry_completes_once(self):
         from tests.test_account_coordinator import TestAccountCoordinator
@@ -466,6 +468,70 @@ class RuntimeServiceTest(unittest.TestCase):
         self.assertFalse(service._is_entry_result_complete(result))
         service._schedule_entry_retry("default", today, result)
         self.assertFalse(service._entry_retry_blocked("default", today))
+
+    def test_manage_completion_does_not_consume_next_interval(self):
+        service, _, _, _ = self._create_service(run_manage_on_startup=True, manager_interval_sec=60)
+        service._record_task_execution = MagicMock()
+        first, second = Future(), Future()
+        with patch.object(service._manage_executor, "submit", side_effect=[first, second]) as submit:
+            with patch("core.runtime_service.wait", side_effect=lambda tasks, timeout: (set(), tasks)):
+                service._run_manage_if_due(0)
+                service._run_manage_if_due(1)
+                service._record_task_execution.assert_not_called()
+                first.set_result({"summary": {"total": 1}})
+                with self.assertLogs("core.runtime_service", level="INFO") as logs:
+                    service._run_manage_if_due(2)
+                self.assertIn("service manage summary: {'default': {'summary': {'total': 1}}}", logs.output[0])
+                service._record_task_execution.assert_called_once_with(
+                    account_id="default", task_name="manage", payload=first.result(),
+                )
+                self.assertEqual(service.cycle_no, 1)
+                service._run_manage_if_due(60)
+                self.assertEqual(submit.call_count, 2)
+                service._run_manage_if_due(120)
+                self.assertEqual(submit.call_count, 2)
+                second.set_result({"summary": {"total": 2}})
+                service._run_manage_if_due(121)
+                self.assertEqual(service._record_task_execution.call_count, 2)
+
+    def test_completed_manage_at_deadline_is_recorded_before_new_tick(self):
+        service, _, _, _ = self._create_service(manager_interval_sec=60)
+        service._record_task_execution = MagicMock()
+        previous = Future()
+        previous.set_result({"summary": {"total": 3}})
+        service._manage_futures_by_account["default"] = previous
+        current = Future()
+        current.set_result({"summary": {"total": 4}})
+        with patch.object(service._manage_executor, "submit", return_value=current) as submit:
+            service._run_manage_if_due(60)
+            submit.assert_called_once()
+        self.assertEqual(service._record_task_execution.call_count, 2)
+        self.assertEqual(service._record_task_execution.call_args_list[0].kwargs["payload"], previous.result())
+
+    def test_background_manage_failure_counts_once_without_advancing_cooldown(self):
+        service, _, manager, _ = self._create_service(manager_interval_sec=60)
+        service._record_task_execution = MagicMock()
+        state = service.account_states["default"]
+        state.failures = service.cfg.account_failure_threshold - 1
+        failed = Future()
+        failed.set_exception(RuntimeError("offline"))
+        service._manage_futures_by_account["default"] = failed
+        service._run_manage_if_due(1)
+        service._run_manage_if_due(2)
+        service._record_task_execution.assert_called_once_with(
+            account_id="default", task_name="manage", payload={"account_id": "default", "error": "offline"},
+        )
+        self.assertEqual(state.failures, service.cfg.account_failure_threshold)
+        self.assertEqual(service.cycle_no, 0)
+        service._run_manage_if_due(60)
+        self.assertEqual(manager.calls, 0)
+
+    def test_snapshot_sampler_internal_type_error_is_not_retried_without_snapshot(self):
+        sampler = MagicMock(side_effect=TypeError("invalid sample"))
+        snapshot = object()
+        with self.assertRaisesRegex(TypeError, "invalid sample"):
+            StrategyRuntimeService._call_with_optional_account_snapshot(sampler, snapshot)
+        sampler.assert_called_once_with(account_snapshot=snapshot)
 
     def test_manage_interval_and_catch_up_limit(self):
         service, _, manager, _ = self._create_service(

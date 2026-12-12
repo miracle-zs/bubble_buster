@@ -499,11 +499,7 @@ class StrategyRuntimeService:
         for aid in due_account_ids:
             strategy = self.account_runtimes[aid].get("strategy")
             coord = self.account_runtimes[aid].get("coordinator")
-            if coord is not None and hasattr(coord, "recover_unknown_attempts"):
-                try:
-                    coord.recover_unknown_attempts()
-                except Exception as exc:
-                    LOGGER.warning("service pre-entry unknown recovery failed account=%s: %s", aid, exc)
+            # AccountCoordinator.step reconciles unknown attempts in the entry worker.
             if strategy is None:
                 LOGGER.warning("service entry skipped account=%s: strategy_missing", aid)
                 continue
@@ -1165,7 +1161,17 @@ class StrategyRuntimeService:
                     task_cycle=hour_key,
                 )
 
+    def _record_manage_summary(self, summary: Dict[str, Dict[str, object]]) -> None:
+        LOGGER.info("service manage summary: %s", summary)
+        for aid, result in summary.items():
+            if not self._account_task_is_running(result):
+                self._record_task_execution(account_id=aid, task_name="manage", payload=result)
+
     def _run_manage_if_due(self, now_monotonic: float, now_local: Optional[datetime] = None) -> None:
+        # Drain background completions on every loop, independently of the patrol cadence.
+        completed = self._collect_finished_manage()
+        if completed:
+            self._record_manage_summary(completed)
         if now_monotonic < self._next_manage_monotonic:
             return
 
@@ -1173,14 +1179,7 @@ class StrategyRuntimeService:
         while now_monotonic >= self._next_manage_monotonic and run_count < max(1, self.cfg.manager_max_catch_up_runs):
             summary = self.run_manage_tick(now_local=now_local, scheduler_wait_sec=0.1)
             run_count += 1
-            LOGGER.info("service manage summary: %s", summary)
-            for aid, res in summary.items():
-                if isinstance(res, dict) and not self._account_task_is_running(res):
-                    self._record_task_execution(
-                        account_id=aid,
-                        task_name="manage",
-                        payload=res,
-                    )
+            self._record_manage_summary(summary)
             self._next_manage_monotonic += self.cfg.manager_interval_sec
 
         if now_monotonic >= self._next_manage_monotonic:
@@ -1378,14 +1377,12 @@ class StrategyRuntimeService:
             return callable_obj()
         try:
             parameters = inspect.signature(callable_obj).parameters
-            accepts_kwargs = any(
-                parameter.kind == inspect.Parameter.VAR_KEYWORD
-                for parameter in parameters.values()
-            )
-            if "account_snapshot" in parameters or accepts_kwargs:
-                return callable_obj(account_snapshot=account_snapshot)
         except (TypeError, ValueError):
-            pass
+            return callable_obj()
+        if "account_snapshot" in parameters or any(
+            parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+        ):
+            return callable_obj(account_snapshot=account_snapshot)
         return callable_obj()
 
     def _record_account_failure(self, account_id: str, error_text: str) -> None:
@@ -1412,6 +1409,14 @@ class StrategyRuntimeService:
                 error_text,
             )
 
+    def _collect_finished_manage(self) -> Dict[str, Dict[str, object]]:
+        outputs: Dict[str, Dict[str, object]] = {}
+        for aid, future in list(self._manage_futures_by_account.items()):
+            if future.done():
+                self._manage_futures_by_account.pop(aid)
+                self._consume_manage_future(aid, future, outputs)
+        return outputs
+
     def run_manage_tick(self, now_local: Optional[datetime] = None, scheduler_wait_sec: Optional[float] = None) -> Dict[str, Dict[str, object]]:
         self.cycle_no += 1
         account_ids = [
@@ -1419,18 +1424,11 @@ class StrategyRuntimeService:
             for aid, ctx in self.account_runtimes.items()
             if str(ctx.get("mode", "full")).strip().lower() == "full"
         ]
-        outputs: Dict[str, Dict[str, object]] = {}
-        completed_accounts = set()
-        for aid, future in list(self._manage_futures_by_account.items()):
-            if not future.done():
-                continue
-            self._manage_futures_by_account.pop(aid, None)
-            self._consume_manage_future(aid, future, outputs)
-            completed_accounts.add(aid)
+        outputs = self._collect_finished_manage()
 
         eligible_accounts = []
         for aid in account_ids:
-            if aid in completed_accounts:
+            if aid in outputs:
                 continue
             if aid in self._manage_futures_by_account:
                 outputs.setdefault(
