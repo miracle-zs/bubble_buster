@@ -88,6 +88,42 @@ class BinanceWeightOptimizationTest(unittest.TestCase):
         client.get_account.assert_called_once_with()
         client.get_position_risk.assert_not_called()
 
+    def test_snapshot_and_stream_each_use_one_database_connection(self) -> None:
+        client = MagicMock()
+        client.get_account.return_value = self._account_payload(position_count=2)
+        provider = AccountSnapshotProvider(client, self.store, account_id="acc01")
+        now = datetime(2026, 10, 1, tzinfo=timezone.utc)
+        with patch.object(self.store, "_connect", wraps=self.store._connect) as connect:
+            provider.capture(now_utc=now)
+            connect.assert_called_once_with()
+            connect.reset_mock()
+            updated = provider.apply_stream_update(
+                balances=[{"a": "USDT", "wb": "800"}],
+                positions=[{"s": "S00USDT", "pa": "-2", "up": "4"}],
+                captured_at_utc=(now + timedelta(seconds=1)).isoformat(),
+            )
+            connect.assert_called_once_with()
+        self.assertIs(updated, provider.capture(now_utc=now))
+        self.assertEqual(updated.equity, 804.5)
+        self.assertEqual(updated.position_risk_by_symbol()["S01USDT"]["positionAmt"], -1)
+        self.assertEqual(self.store.get_latest_account_state()["equity"], updated.equity)
+        client.get_account.assert_called_once_with()
+
+    def test_snapshot_risk_selection_matches_patrol_for_duplicate_legs(self) -> None:
+        client = MagicMock()
+        payload = self._account_payload(0)
+        payload["positions"] = [
+            {"symbol": "BTCUSDT", "positionSide": "LONG", "positionAmt": "1"},
+            {"symbol": "BTCUSDT", "positionSide": "SHORT", "positionAmt": "-2"},
+            {"symbol": "BTCUSDT", "positionSide": "BOTH", "positionAmt": "-3"},
+        ]
+        client.get_account.return_value = payload
+        snapshot = AccountSnapshotProvider(client, self.store, account_id="acc01").capture()
+        self.assertEqual(
+            snapshot.position_risk_by_symbol()["BTCUSDT"],
+            PositionManager._find_symbol_position_risk(list(snapshot.positions), "BTCUSDT"),
+        )
+
     def test_position_verification_merges_missing_risk_fields_once(self) -> None:
         client = MagicMock()
         client.base_url = "https://fapi.binance.com"

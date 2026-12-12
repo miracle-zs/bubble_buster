@@ -793,6 +793,11 @@ class PositionManagerTest(unittest.TestCase):
         row = self._get_position(position_id)
         self.assertIsNone(row["last_error"])
 
+        client.get_order.side_effect = [{"status": "NEW"}, {"status": "NEW"}]
+        with patch.object(self.store, "clear_position_error", wraps=self.store.clear_position_error) as clear:
+            self.assertEqual(manager.run_once()["errors"], 0)
+            clear.assert_not_called()
+
     def test_daily_loss_cut_closes_only_losing_positions(self) -> None:
         losing_id = self._insert_open_position(
             symbol="BTCUSDT",

@@ -1937,19 +1937,6 @@ class StateStore:
         asset: str = "USDT",
     ) -> None:
         """Merge the changed subset delivered by ACCOUNT_UPDATE."""
-        with self._connect_ctx() as conn:
-            current = conn.execute(
-                "SELECT * FROM account_state WHERE account_id = ?",
-                (self.account_id,),
-            ).fetchone()
-            current_captured = str(current["captured_at_utc"]) if current and current["captured_at_utc"] else ""
-            if (
-                current is not None
-                and str(current["stream_status"] or "").upper() == "STREAM"
-                and _is_strictly_newer_iso(current_captured, captured_at_utc)
-            ):
-                return
-        self.upsert_account_position_updates(positions, captured_at_utc=captured_at_utc)
         normalized_asset = str(asset or "USDT").strip().upper()
         balance_row = next(
             (
@@ -1961,9 +1948,18 @@ class StateStore:
         )
         with self._connect_ctx() as conn:
             current = conn.execute(
-                "SELECT * FROM account_state WHERE account_id = ?",
+                "SELECT captured_at_utc, stream_status, wallet_balance, available_balance FROM account_state WHERE account_id = ?",
                 (self.account_id,),
             ).fetchone()
+            current_captured = str(current["captured_at_utc"]) if current and current["captured_at_utc"] else ""
+            if (
+                current is not None
+                and str(current["stream_status"] or "").upper() == "STREAM"
+                and _is_strictly_newer_iso(current_captured, captured_at_utc)
+            ):
+                return
+            for row in positions:
+                self._upsert_account_position_row(conn, row, captured_at_utc)
             if current is None and balance_row is None:
                 return
             try:

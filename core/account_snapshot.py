@@ -32,15 +32,17 @@ class AccountSnapshot:
     def position_risk_by_symbol(self) -> Dict[str, Dict[str, Any]]:
         """Select the short/negative row for each symbol, with a stable fallback."""
         result: Dict[str, Dict[str, Any]] = {}
+        preferred: set[str] = set()
         for row in self.positions:
             symbol = str(row.get("symbol") or "").strip().upper()
-            if not symbol:
+            if not symbol or symbol in preferred:
                 continue
-            existing = result.get(symbol)
+            result.setdefault(symbol, row)
             position_side = str(row.get("positionSide") or "BOTH").strip().upper()
             position_amt = _number(row.get("positionAmt"))
-            if existing is None or position_side == "SHORT" or position_amt < 0:
+            if position_side == "SHORT" or position_amt < 0:
                 result[symbol] = row
+                preferred.add(symbol)
         return result
 
 
@@ -92,24 +94,25 @@ class AccountSnapshotProvider:
             if not force and self._cached is not None and self._cached_minute == minute_key:
                 return self._cached
 
-            previous_positions = self.store.list_account_position_state()
-            snapshot = self._from_payload(
-                payload,
-                captured_at=now,
-                fallback_positions=previous_positions,
-            )
-            self.store.replace_account_state(
-                captured_at_utc=snapshot.captured_at_utc,
-                wallet_balance=snapshot.wallet_balance,
-                unrealized_pnl=snapshot.unrealized_pnl,
-                equity=snapshot.equity,
-                available_balance=snapshot.available_balance,
-                positions=list(snapshot.positions),
-                raw_json=payload,
-                stream_status="REST",
-            )
-            latest = self.store.get_latest_account_state()
-            latest_captured = str(latest.get("captured_at_utc") or "") if latest else ""
+            with self.store.unit_of_work():
+                previous_positions = self.store.list_account_position_state()
+                snapshot = self._from_payload(
+                    payload,
+                    captured_at=now,
+                    fallback_positions=previous_positions,
+                )
+                self.store.replace_account_state(
+                    captured_at_utc=snapshot.captured_at_utc,
+                    wallet_balance=snapshot.wallet_balance,
+                    unrealized_pnl=snapshot.unrealized_pnl,
+                    equity=snapshot.equity,
+                    available_balance=snapshot.available_balance,
+                    positions=list(snapshot.positions),
+                    raw_json=payload,
+                    stream_status="REST",
+                )
+                latest = self.store.get_latest_account_state()
+                latest_captured = str(latest.get("captured_at_utc") or "") if latest else ""
             if latest and latest_captured > snapshot.captured_at_utc:
                 self._cached = AccountSnapshot(
                     account_id=snapshot.account_id,
@@ -199,14 +202,15 @@ class AccountSnapshotProvider:
         already-captured minute snapshot from that ledger without another REST
         account read.
         """
-        self.store.apply_account_stream_update(
-            balances=balances,
-            positions=positions,
-            captured_at_utc=captured_at_utc,
-            asset=self.asset,
-        )
-        state = self.store.get_latest_account_state()
-        stored_positions = self.store.list_account_position_state()
+        with self.store.unit_of_work():
+            self.store.apply_account_stream_update(
+                balances=balances,
+                positions=positions,
+                captured_at_utc=captured_at_utc,
+                asset=self.asset,
+            )
+            state = self.store.get_latest_account_state()
+            stored_positions = self.store.list_account_position_state()
         with self._lock:
             if self._cached is None or state is None:
                 return self._cached

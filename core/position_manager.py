@@ -2,6 +2,7 @@ import logging
 import json
 import threading
 from collections import deque
+from contextlib import nullcontext
 from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from typing import Any, Dict, List, Optional, Set
@@ -2840,10 +2841,15 @@ class PositionManager:
             "errors": [],
         }
 
+        snapshot = self._active_account_snapshot
+        risks = snapshot.position_risk_by_symbol() if snapshot is not None else None
         for pos in positions:
             try:
-                result = self._manage_position(pos)
-                self.store.clear_position_error(int(pos["id"]))
+                symbol = str(pos["symbol"])
+                risk = risks.get(symbol) if risks is not None else self._get_symbol_position_risk(symbol)
+                result = self._manage_position(pos, risk)
+                if pos["last_error"] is not None:
+                    self.store.clear_position_error(int(pos["id"]))
                 if result and result.get("type") in summary:
                     result_type = str(result["type"])
                     summary[result_type] += 1
@@ -3049,11 +3055,12 @@ class PositionManager:
             return value
         return str(value or "").strip().lower() in {"1", "true", "yes"}
 
-    def _manage_position(self, pos: Dict[str, object]) -> Optional[Dict[str, object]]:
+    def _manage_position(
+        self, pos: Dict[str, object], risk: Optional[Dict[str, str]]
+    ) -> Optional[Dict[str, object]]:
         position_id = int(pos["id"])
         symbol = str(pos["symbol"])
 
-        risk = self._get_symbol_position_risk(symbol)
         position_amt = None
         if risk is not None:
             position_amt = self._safe_float(risk.get("positionAmt"), default=0.0)
@@ -3193,10 +3200,11 @@ class PositionManager:
         pos: Dict[str, object],
     ) -> tuple[Optional[str], Optional[str]]:
         symbol = str(pos["symbol"])
-        return (
-            self._get_order_status(symbol, pos.get("tp_order_id"), pos.get("tp_client_order_id")),
-            self._get_order_status(symbol, pos.get("sl_order_id"), pos.get("sl_client_order_id")),
-        )
+        with self.store.unit_of_work() if self.order_state is not None else nullcontext():
+            return (
+                self._get_order_status(symbol, pos.get("tp_order_id"), pos.get("tp_client_order_id")),
+                self._get_order_status(symbol, pos.get("sl_order_id"), pos.get("sl_client_order_id")),
+            )
 
     def _close_if_recorded_exit_filled(
         self,
