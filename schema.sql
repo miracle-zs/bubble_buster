@@ -373,6 +373,9 @@ CREATE TABLE IF NOT EXISTS fills (
 CREATE INDEX IF NOT EXISTS idx_fills_time ON fills(event_time_utc);
 CREATE INDEX IF NOT EXISTS idx_fills_symbol_time ON fills(symbol, event_time_utc);
 CREATE INDEX IF NOT EXISTS idx_fills_position ON fills(position_id);
+CREATE INDEX IF NOT EXISTS idx_fills_priced_position
+    ON fills(position_id, event_time_utc, id, realized_pnl, commission, commission_asset)
+    WHERE realized_pnl IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS locks (
     lock_name TEXT PRIMARY KEY,

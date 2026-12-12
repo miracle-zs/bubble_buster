@@ -1787,20 +1787,17 @@ class DashboardDataProvider:
             "current_drawdown_pct": round(current_drawdown_pct, 6),
         }
 
-    def _resample_curve(
-        self,
-        curve: List[Dict[str, Any]],
-        max_points: int,
-    ) -> List[Dict[str, Any]]:
-        target = max(2, int(max_points))
-        total_points = len(curve)
+    @staticmethod
+    def _curve_indices(equities: List[float], max_points: int) -> List[int]:
+        target = max(2, max_points)
+        total_points = len(equities)
         if total_points <= target:
-            return [dict(point) for point in curve]
+            return list(range(total_points))
         if target == 2:
-            return [dict(curve[0]), dict(curve[-1])]
+            return [0, total_points - 1]
 
         interior_count = total_points - 2
-        # Bucket by time and keep first/min/max/last in each bucket to preserve shape.
+        # Keep the first, minimum, maximum and last point in each equal-size bucket.
         bucket_count = max(1, target // 4)
         selected: List[int] = [0]
         for bucket in range(bucket_count):
@@ -1808,58 +1805,28 @@ class DashboardDataProvider:
             end = 1 + int((bucket + 1) * interior_count / bucket_count)
             if end <= start:
                 continue
-            min_idx = max_idx = start
-            min_equity = max_equity = self._safe_float(curve[start].get("equity")) or 0.0
-            for idx in range(start + 1, end):
-                equity = self._safe_float(curve[idx].get("equity")) or 0.0
-                if equity < min_equity:
-                    min_idx = idx
-                    min_equity = equity
-                if equity > max_equity:
-                    max_idx = idx
-                    max_equity = equity
+            # Compare displayed values so ties at 8 decimals keep the earliest point.
+            values = [round(value, 8) for value in equities[start:end]]
+            min_idx = start + values.index(min(values))
+            max_idx = start + values.index(max(values))
             selected.extend(sorted({start, min_idx, max_idx, end - 1}))
         selected.append(total_points - 1)
-        selected = sorted(set(selected))
         if len(selected) <= target:
-            return [dict(curve[idx]) for idx in selected]
+            return selected
 
         interior = selected[1:-1]
-        keep_interior = max(0, target - 2)
-        sampled_interior: List[int] = []
-        if keep_interior > 0 and interior:
-            if keep_interior >= len(interior):
-                sampled_interior = interior
-            elif keep_interior == 1:
-                sampled_interior = [interior[len(interior) // 2]]
-            else:
-                step = (len(interior) - 1) / float(keep_interior - 1)
-                used = set()
-                for i in range(keep_interior):
-                    pick = interior[int(round(i * step))]
-                    if pick in used:
-                        continue
-                    sampled_interior.append(pick)
-                    used.add(pick)
-                if len(sampled_interior) < keep_interior:
-                    for pick in interior:
-                        if pick in used:
-                            continue
-                        sampled_interior.append(pick)
-                        used.add(pick)
-                        if len(sampled_interior) >= keep_interior:
-                            break
-                sampled_interior = sorted(sampled_interior[:keep_interior])
-
-        final_indices = [0] + sampled_interior + [total_points - 1]
-        return [dict(curve[idx]) for idx in final_indices]
+        if target == 3:
+            return [0, interior[len(interior) // 2], total_points - 1]
+        step = (len(interior) - 1) / (target - 3)
+        sampled = [interior[round(i * step)] for i in range(target - 2)]
+        return [0, *sampled, total_points - 1]
 
     def _query_wallet_rows(
         self,
         conn: sqlite3.Connection,
         window_start_utc: Optional[str],
         account_id: Optional[str] = None,
-    ) -> List[Dict[str, Any]]:
+    ) -> List[Tuple[int, str, float]]:
         params: List[Any] = []
         where_sql = "WHERE error IS NULL"
         if account_id:
@@ -1868,8 +1835,9 @@ class DashboardDataProvider:
         if window_start_utc:
             where_sql += " AND captured_at_utc >= ?"
             params.append(window_start_utc)
-        return self._query_rows(
-            conn,
+        cursor = conn.cursor()
+        cursor.row_factory = None
+        return cursor.execute(
             f"""
             SELECT id, captured_at_utc, balance_usdt
             FROM wallet_snapshots
@@ -1877,7 +1845,7 @@ class DashboardDataProvider:
             ORDER BY captured_at_utc ASC, id ASC
             """,
             tuple(params),
-        )
+        ).fetchall()
 
     def get_wallet_snapshot_at_or_after(
         self,
@@ -1981,32 +1949,22 @@ class DashboardDataProvider:
         conn: sqlite3.Connection,
         now_utc: datetime,
         wallet_balance_usdt: Optional[float],
-        window_start_utc: Optional[str],
+        wallet_rows: List[Tuple[int, str, float]],
         max_points: int,
         account_id: Optional[str] = None,
-        wallet_rows: Optional[List[Dict[str, Any]]] = None,
         wallet_as_of_utc: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-        if wallet_rows is None:
-            wallet_rows = self._query_wallet_rows(
-                conn=conn,
-                window_start_utc=window_start_utc,
-                account_id=account_id,
-            )
 
         curve: List[Dict[str, Any]] = []
         if wallet_rows:
-            base_balance = self._safe_float(wallet_rows[0].get("balance_usdt")) or 0.0
-            for row in wallet_rows:
-                balance = self._safe_float(row.get("balance_usdt"))
-                if balance is None:
-                    continue
+            balances = [row[2] for row in wallet_rows]
+            for idx in self._curve_indices(balances, max_points):
                 curve.append(
                     {
-                        "t": row.get("captured_at_utc"),
-                        "equity": round(balance, 8),
+                        "t": wallet_rows[idx][1],
+                        "equity": round(balances[idx], 8),
                         "pnl": 0.0,
-                        "cum_pnl": round(balance - base_balance, 8),
+                        "cum_pnl": round(balances[idx] - balances[0], 8),
                     }
                 )
         elif wallet_balance_usdt is not None:
@@ -2020,7 +1978,6 @@ class DashboardDataProvider:
                 }
             ]
 
-        curve = self._resample_curve(curve, max_points)
         dd = self._apply_drawdown(curve)
         total_realized_pnl = float(curve[-1]["cum_pnl"]) if curve else 0.0
         net_cashflow_usdt = 0.0
@@ -2248,19 +2205,12 @@ class DashboardDataProvider:
         conn: sqlite3.Connection,
         now_utc: datetime,
         wallet_balance_usdt: Optional[float],
-        window_start_utc: Optional[str],
+        wallet_rows: List[Tuple[int, str, float]],
         max_points: int,
         account_id: Optional[str] = None,
         include_trade_stats: bool = True,
-        wallet_rows: Optional[List[Dict[str, Any]]] = None,
         wallet_as_of_utc: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-        if wallet_rows is None:
-            wallet_rows = self._query_wallet_rows(
-                conn=conn,
-                window_start_utc=window_start_utc,
-                account_id=account_id,
-            )
         cashflow_rows: List[Dict[str, Any]] = []
         params: List[Any] = []
         where_sql = "WHERE asset = 'USDT'"
@@ -2285,43 +2235,33 @@ class DashboardDataProvider:
 
         curve: List[Dict[str, Any]] = []
         cum_cashflow = 0.0
+        cashflow_baseline = 0.0
         cf_idx = 0
-        prev_cum_pnl = 0.0
-        baseline_equity: Optional[float] = None
-        cashflow_baseline: Optional[float] = None
-
-        for row in wallet_rows:
-            t = str(row.get("captured_at_utc") or "")
-            balance = self._safe_float(row.get("balance_usdt"))
-            if balance is None:
-                continue
-            while cf_idx < len(cashflow_rows):
-                cf_t = str(cashflow_rows[cf_idx].get("event_time_utc") or "")
-                if cf_t and cf_t <= t:
-                    cum_cashflow += self._safe_float(cashflow_rows[cf_idx].get("amount")) or 0.0
-                    cf_idx += 1
-                    continue
-                break
-
-            if cashflow_baseline is None:
-                # Align strategy-equity start point to account-equity start point:
-                # only cashflow AFTER first wallet snapshot should shift strategy curve.
+        cashflows: List[float] = []
+        equities: List[float] = []
+        for _, timestamp, balance in wallet_rows:
+            while cf_idx < len(cashflow_rows) and cashflow_rows[cf_idx]["event_time_utc"] <= timestamp:
+                cum_cashflow += cashflow_rows[cf_idx]["amount"]
+                cf_idx += 1
+            # Flows through the first snapshot are already part of its balance.
+            if not equities:
                 cashflow_baseline = cum_cashflow
-            effective_cashflow = cum_cashflow - (cashflow_baseline or 0.0)
-            strategy_equity = balance - effective_cashflow
-            if baseline_equity is None:
-                baseline_equity = strategy_equity
-            cum_pnl = strategy_equity - (baseline_equity or 0.0)
-            pnl = cum_pnl - prev_cum_pnl
-            prev_cum_pnl = cum_pnl
+            effective_cashflow = cum_cashflow - cashflow_baseline
+            cashflows.append(effective_cashflow)
+            equities.append(balance - effective_cashflow)
 
+        baseline_equity = equities[0] if equities else 0.0
+        for idx in self._curve_indices(equities, max_points):
+            # Point PnL uses the previous raw sample, even when it was skipped.
+            cum_pnl = equities[idx] - baseline_equity
+            prev_cum_pnl = equities[idx - 1] - baseline_equity if idx else 0.0
             curve.append(
                 {
-                    "t": t,
-                    "equity": round(strategy_equity, 8),
-                    "pnl": round(pnl, 8),
+                    "t": wallet_rows[idx][1],
+                    "equity": round(equities[idx], 8),
+                    "pnl": round(cum_pnl - prev_cum_pnl, 8),
                     "cum_pnl": round(cum_pnl, 8),
-                    "cum_cashflow": round(effective_cashflow, 8),
+                    "cum_cashflow": round(cashflows[idx], 8),
                 }
             )
 
@@ -2350,7 +2290,6 @@ class DashboardDataProvider:
             ]
             baseline_equity = 0.0
 
-        curve = self._resample_curve(curve, max_points)
         dd = self._apply_drawdown(curve)
         trade_stats = (
             self._load_trade_outcome_stats(conn, now_utc, account_id=account_id)
@@ -2752,7 +2691,6 @@ class DashboardDataProvider:
                             conn=conn,
                             now_utc=now_utc,
                             wallet_balance_usdt=self._safe_float(data["wallet"].get("balance_usdt")),
-                            window_start_utc=window_start_utc,
                             max_points=points_limit,
                             account_id=scoped_account,
                             include_trade_stats=include_trade_stats,
@@ -2767,7 +2705,6 @@ class DashboardDataProvider:
                             conn=conn,
                             now_utc=now_utc,
                             wallet_balance_usdt=self._safe_float(data["wallet"].get("balance_usdt")),
-                            window_start_utc=window_start_utc,
                             max_points=points_limit,
                             account_id=scoped_account,
                             wallet_rows=wallet_rows,
@@ -2929,11 +2866,6 @@ class DashboardDataProvider:
                     )
 
                 for account_id in account_ids:
-                    where_sql = "WHERE error IS NULL AND account_id = ?"
-                    wallet_params: List[Any] = [account_id]
-                    if window_start_utc:
-                        where_sql += " AND captured_at_utc >= ?"
-                        wallet_params.append(window_start_utc)
                     wallet_rows = (
                         load_four_hour_wallet_snapshot_candidates(
                             conn=conn,
@@ -2950,35 +2882,13 @@ class DashboardDataProvider:
                             window_start_utc=window_start_utc,
                         )
                     if wallet_rows is None:
-                        wallet_rows = conn.execute(
-                            f"""
-                            SELECT id, captured_at_utc, balance_usdt
-                            FROM wallet_snapshots
-                            {where_sql}
-                            ORDER BY captured_at_utc ASC, id ASC
-                            """,
-                            tuple(wallet_params),
-                        ).fetchall()
-                    raw_curve: List[Dict[str, Any]] = []
-                    for row in wallet_rows:
-                        if isinstance(row, sqlite3.Row):
-                            balance_value = row["balance_usdt"]
-                            captured_at_value = row["captured_at_utc"]
-                        else:
-                            _, captured_at_value, balance_value = row
-                        balance = self._safe_float(balance_value)
-                        captured_at = str(captured_at_value or "").strip()
-                        if balance is None or not captured_at:
-                            continue
-                        raw_curve.append(
-                            {
-                                "t": captured_at,
-                                "equity": round(balance, 8),
-                            }
-                        )
-                    del wallet_rows
-
-                    curve = self._resample_curve(raw_curve, points_limit)
+                        wallet_rows = self._query_wallet_rows(conn, window_start_utc, account_id)
+                    balances = [row[2] for row in wallet_rows]
+                    curve = [
+                        {"t": wallet_rows[idx][1], "equity": round(balances[idx], 8)}
+                        for idx in self._curve_indices(balances, points_limit)
+                    ]
+                    del wallet_rows, balances
                     baseline = self._safe_float(curve[0].get("equity")) if curve else None
                     if baseline is None or baseline <= 0:
                         payload["series"].append(

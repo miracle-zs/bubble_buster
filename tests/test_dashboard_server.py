@@ -1692,6 +1692,31 @@ class DashboardServerTest(unittest.TestCase):
         self.assertEqual(snapshot["wallet"]["balance_usdt"], 1000.0)
         self.assertEqual(snapshot["balance_curve"][-1]["equity"], 1000.0)
 
+    def test_downsampling_preserves_rounded_ties_and_endpoints(self) -> None:
+        equities = [10.0, 10.0, 8.0, 7.999999999, 12.0, 11.0, 10.0]
+        self.assertEqual(DashboardDataProvider._curve_indices(equities, 5), [0, 1, 4, 5, 6])
+        self.assertEqual(DashboardDataProvider._curve_indices(equities, 6), [0, 1, 2, 4, 5, 6])
+
+    def test_sampled_strategy_pnl_uses_previous_raw_balance_and_flow(self) -> None:
+        start = datetime(2026, 2, 13, tzinfo=timezone.utc)
+        times = [(start + timedelta(minutes=i)).isoformat() for i in range(252)]
+        with sqlite3.connect(self.db_path) as conn:
+            conn.executemany(
+                """INSERT INTO wallet_snapshots(captured_at_utc, balance_usdt, created_at_utc)
+                   VALUES (?, ?, ?)""",
+                [(t, 100 + i + (50 if i >= 7 else 0), t) for i, t in enumerate(times)],
+            )
+        self.store.add_cashflow_event(times[7], "USDT", 50, "TRANSFER")
+        provider = DashboardDataProvider(self.db_path, self.log_file, "UTC", 7, 40)
+        snapshot = provider.snapshot(curve_points=100, include_trade_stats=False)
+        strategy = snapshot["strategy_equity_curve"]
+        self.assertEqual([point["t"] for point in strategy[:3]], [times[0], times[1], times[10]])
+        self.assertEqual(strategy[2]["cum_cashflow"], 50)
+        self.assertEqual(strategy[2]["pnl"], 1)
+        self.assertEqual(strategy[2]["cum_pnl"], 10)
+        self.assertEqual(snapshot["balance_curve"][2]["cum_pnl"], 60)
+        self.assertEqual(strategy[-1]["t"], times[-1])
+
     def test_strategy_equity_ignores_cashflow(self) -> None:
         self.store.add_wallet_snapshot("2026-02-13T00:00:00+00:00", 100.0, source="API")
         self.store.add_wallet_snapshot("2026-02-13T00:01:00+00:00", 130.0, source="API")
