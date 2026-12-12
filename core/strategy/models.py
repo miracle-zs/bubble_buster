@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional, TypedDict
 
 
 @dataclass(frozen=True)
@@ -46,6 +46,23 @@ class EntryStructureWindow:
     bearish_close_time_utc: datetime
     window_start_utc: datetime
     highest_price: float
+
+
+class RebalanceEvaluation(TypedDict):
+    position_id: int
+    symbol: str
+    status: Literal["SKIPPED", "PLANNED"]
+    reason: str
+    side: Optional[str]
+    ref_price: Optional[float]
+    current_notional: float
+    target_notional: float
+    deviation_notional: float
+    deadband_notional: float
+    max_adjust_notional: float
+    requested_adjust_notional: float
+    qty: float
+    est_notional: float
 
 
 @dataclass(frozen=True)

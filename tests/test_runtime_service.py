@@ -2269,6 +2269,33 @@ def test_hourly_exchange_take_profit_runs_only_once_per_local_hour() -> None:
     assert manager.hourly_take_profit_calls == 2
 
 
+def test_entry_wait_history_preserves_changes_errors_and_other_accounts(tmp_path) -> None:
+    from core.state_store import StateStore
+
+    store = StateStore(str(tmp_path / "state.db"), "schema.sql")
+    store.init_schema()
+    service, strategy, _, _ = RuntimeServiceTest()._create_service()
+    strategy.store = store
+    waiting = {"status": "WAITING", "run_id": "r1", "opened": 1}
+    for i, payload in enumerate([
+        waiting, dict(reversed(list(waiting.items()))), dict(waiting, opened=2), waiting,
+        dict(waiting, failed=1), dict(waiting, failed=1),
+        dict(waiting, scale_in_added=1), dict(waiting, scale_in_added=1),
+        dict(waiting, run_id="r2"), dict(waiting, run_id="r2"),
+    ]):
+        timestamp = f"2026-12-12T13:00:0{i}+00:00"
+        service._record_task_execution(
+            "default" if i != 9 else "other", "entry", payload,
+            started_at_utc=timestamp, completed_at_utc=timestamp, task_cycle="2026-12-12",
+        )
+    history = store.list_task_executions(account_id="default", task_name="entry")
+    assert [row["observation_count"] for row in history] == [1] * 7 + [2]
+    assert history[-1]["started_at_utc"] == "2026-12-12T13:00:00+00:00"
+    assert history[-1]["completed_at_utc"] == "2026-12-12T13:00:01+00:00"
+    assert history[-1]["last_heartbeat_utc"] == history[-1]["completed_at_utc"]
+    assert store.get_latest_task_executions("other")["entry"]["observation_count"] == 1
+
+
 def test_runtime_service_records_task_executions(tmp_path) -> None:
     from core.state_store import StateStore
 

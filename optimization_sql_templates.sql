@@ -1,5 +1,6 @@
 -- Optimization SQL templates for rebalance strategy (SQLite).
 -- Database: state.db
+-- Identical consecutive skips count once per observation, grouped by first timestamp.
 -- Purpose: evaluate rebalance behavior and generate features for parameter tuning.
 --
 -- Usage:
@@ -21,8 +22,8 @@ SELECT
     (SELECT COUNT(*) FROM positions x, params p WHERE x.opened_at_utc BETWEEN p.from_utc AND p.to_utc) AS position_count,
     (SELECT COUNT(*) FROM order_events e, params p WHERE e.event_time_utc BETWEEN p.from_utc AND p.to_utc) AS order_event_count,
     (SELECT COUNT(*) FROM fills f, params p WHERE f.event_time_utc BETWEEN p.from_utc AND p.to_utc) AS fill_count,
-    (SELECT COUNT(*) FROM rebalance_cycles c, params p WHERE c.started_at_utc BETWEEN p.from_utc AND p.to_utc) AS rebalance_cycle_count,
-    (SELECT COUNT(*) FROM rebalance_actions a, params p WHERE a.created_at_utc BETWEEN p.from_utc AND p.to_utc) AS rebalance_action_count,
+    (SELECT COALESCE(SUM(c.observation_count), 0) FROM rebalance_cycles c, params p WHERE c.started_at_utc BETWEEN p.from_utc AND p.to_utc) AS rebalance_cycle_count,
+    (SELECT COALESCE(SUM(c.observation_count), 0) FROM rebalance_actions a JOIN rebalance_cycles c ON c.id = a.cycle_id, params p WHERE a.created_at_utc BETWEEN p.from_utc AND p.to_utc) AS rebalance_action_count,
     (
         SELECT ROUND(100.0 * SUM(CASE WHEN a.order_id IS NOT NULL THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 2)
         FROM rebalance_actions a, params p
@@ -42,12 +43,12 @@ SELECT
     substr(c.started_at_utc, 1, 10) AS trade_day_utc,
     c.reason_tag,
     c.mode,
-    COUNT(*) AS cycles,
+    SUM(c.observation_count) AS cycles,
     SUM(c.planned_count) AS planned_total,
     SUM(c.adjusted_count) AS adjusted_total,
     ROUND(100.0 * SUM(c.adjusted_count) / NULLIF(SUM(c.planned_count), 0), 2) AS adjust_rate_pct,
     SUM(c.error_count) AS errors_total,
-    ROUND(AVG(c.error_count), 4) AS avg_errors_per_cycle,
+    ROUND(1.0 * SUM(c.error_count) / SUM(c.observation_count), 4) AS avg_errors_per_cycle,
     ROUND(SUM(c.reduced_notional_usdt), 6) AS reduced_notional_total,
     ROUND(SUM(c.added_notional_usdt), 6) AS added_notional_total
 FROM rebalance_cycles c, params p
@@ -65,10 +66,11 @@ WITH params AS (
 )
 SELECT
     COALESCE(a.skip_reason, 'UNKNOWN') AS skip_reason,
-    COUNT(*) AS cnt,
-    ROUND(100.0 * COUNT(*) / NULLIF(SUM(COUNT(*)) OVER (), 0), 2) AS pct,
-    ROUND(AVG(ABS(COALESCE(a.deviation_notional_usdt, 0))), 6) AS avg_abs_deviation
-FROM rebalance_actions a, params p
+    SUM(c.observation_count) AS cnt,
+    ROUND(100.0 * SUM(c.observation_count) / SUM(SUM(c.observation_count)) OVER (), 2) AS pct,
+    ROUND(SUM(ABS(COALESCE(a.deviation_notional_usdt, 0.0)) * c.observation_count)
+          / SUM(c.observation_count), 6) AS avg_abs_deviation
+FROM rebalance_actions a JOIN rebalance_cycles c ON c.id = a.cycle_id, params p
 WHERE a.created_at_utc BETWEEN p.from_utc AND p.to_utc
   AND a.status = 'SKIPPED'
 GROUP BY COALESCE(a.skip_reason, 'UNKNOWN')
@@ -230,6 +232,7 @@ WITH params AS (
 cycle_cost AS (
     SELECT
         c.id AS cycle_id,
+        c.observation_count,
         c.mode,
         c.reason_tag,
         c.started_at_utc,
@@ -257,14 +260,14 @@ cycle_cost AS (
 SELECT
     mode,
     reason_tag,
-    COUNT(*) AS cycles,
-    ROUND(AVG(planned_count), 4) AS avg_planned,
-    ROUND(AVG(adjusted_count), 4) AS avg_adjusted,
-    ROUND(AVG(error_count), 4) AS avg_errors,
+    SUM(observation_count) AS cycles,
+    ROUND(1.0 * SUM(planned_count) / SUM(observation_count), 4) AS avg_planned,
+    ROUND(1.0 * SUM(adjusted_count) / SUM(observation_count), 4) AS avg_adjusted,
+    ROUND(1.0 * SUM(error_count) / SUM(observation_count), 4) AS avg_errors,
     ROUND(SUM(realized_pnl_sum), 6) AS realized_pnl_sum,
     ROUND(SUM(commission_sum), 6) AS commission_sum,
     ROUND(SUM(realized_pnl_sum) - SUM(commission_sum), 6) AS net_pnl_after_fee_proxy,
-    ROUND(AVG(reduced_notional_usdt + added_notional_usdt), 6) AS avg_turnover
+    ROUND(1.0 * SUM(reduced_notional_usdt + added_notional_usdt) / SUM(observation_count), 6) AS avg_turnover
 FROM cycle_cost
 GROUP BY mode, reason_tag
 ORDER BY mode, reason_tag;
@@ -281,6 +284,7 @@ WITH params AS (
 base AS (
     SELECT
         a.symbol,
+        c.observation_count,
         a.status,
         a.action_side,
         a.est_notional_usdt,
@@ -288,6 +292,7 @@ base AS (
         COALESCE(f.realized_pnl, 0.0) AS realized_pnl,
         COALESCE(f.commission, 0.0) AS commission
     FROM rebalance_actions a
+    JOIN rebalance_cycles c ON c.id = a.cycle_id
     LEFT JOIN fills f
       ON f.order_id = a.order_id
      AND f.symbol = a.symbol
@@ -296,17 +301,17 @@ base AS (
 )
 SELECT
     symbol,
-    COUNT(*) AS action_count,
-    SUM(CASE WHEN status = 'SKIPPED' THEN 1 ELSE 0 END) AS skipped_count,
+    SUM(observation_count) AS action_count,
+    SUM(CASE WHEN status = 'SKIPPED' THEN observation_count ELSE 0 END) AS skipped_count,
     SUM(CASE WHEN status = 'ADJUSTED' THEN 1 ELSE 0 END) AS adjusted_count,
-    ROUND(AVG(est_notional_usdt), 6) AS avg_est_notional,
-    ROUND(AVG(abs_deviation), 6) AS avg_abs_deviation,
+    ROUND(SUM(est_notional_usdt * observation_count) / SUM(CASE WHEN est_notional_usdt IS NOT NULL THEN observation_count END), 6) AS avg_est_notional,
+    ROUND(SUM(abs_deviation * observation_count) / SUM(observation_count), 6) AS avg_abs_deviation,
     ROUND(SUM(realized_pnl), 6) AS sum_realized_pnl,
     ROUND(SUM(commission), 6) AS sum_commission,
     ROUND(SUM(realized_pnl) - SUM(commission), 6) AS net_pnl_after_fee_proxy
 FROM base
 GROUP BY symbol
-HAVING COUNT(*) >= 5
+HAVING SUM(observation_count) >= 5
 ORDER BY net_pnl_after_fee_proxy ASC, action_count DESC
 LIMIT 100;
 
@@ -328,6 +333,8 @@ SELECT
     c.equity_usdt,
     c.target_notional_per_position_usdt,
     c.started_at_utc AS cycle_time_utc,
+    c.completed_at_utc AS cycle_end_utc,
+    c.observation_count,
     a.id AS action_id,
     a.position_id,
     a.symbol,

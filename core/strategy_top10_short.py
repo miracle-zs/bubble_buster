@@ -1,4 +1,7 @@
+import hashlib
+import json
 import logging
+import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +20,7 @@ from core.market_fill_reconciler import MarketFillReconciler
 from core.account_snapshot import AccountSnapshotProvider
 from core.risk import CentralExitExecutor, build_client_order_id
 from core.state_store import StateStore
+from core.strategy.models import RebalanceEvaluation
 from infra.binance_futures_client import (
     BinanceAPIError,
     BinanceFuturesClient,
@@ -3356,37 +3360,67 @@ class Top10ShortStrategy:
             "mode": self.rebalance_mode,
             "virtual_slots": 0,
         }
-        skip_reason: Optional[str] = None
-        cycle_id: Optional[int] = None
-        try:
-            cycle_id = self.store.create_rebalance_cycle(
-                run_id=run_id,
-                reason_tag=reason_tag,
-                mode=self.rebalance_mode,
-                reduce_only=reduce_only,
-                target_count=target_count,
-            )
-        except Exception as exc:  # noqa: BLE001
-            LOGGER.exception("Failed to create rebalance cycle row: %s", exc)
-        summary["cycle_id"] = cycle_id
+        started_at = self._utc_now_iso()
+        evaluations: List[RebalanceEvaluation] = []
+        action_id_by_position: Dict[int, int] = {}
 
-        def _finalize_and_return(reason: Optional[str]) -> Dict[str, object]:
-            try:
-                if cycle_id is not None:
+        def record_cycle(reason: Optional[str]) -> Dict[str, object]:
+            # Calculate first, then persist the full plan before submitting any orders.
+            fingerprint = None
+            if run_id and reason in {"NO_ADJUSTMENT_PLAN", "NO_OPEN_POSITIONS"}:
+                details = (reason_tag, reduce_only, reason, summary, evaluations)
+                fingerprint = hashlib.sha256(json.dumps(details, sort_keys=True).encode()).digest()
+            with self.store.unit_of_work():
+                if run_id and fingerprint is not None:
+                    previous = self.store.extend_skipped_rebalance(run_id, fingerprint)
+                    if previous is not None:
+                        summary["cycle_id"] = previous
+                        return summary
+                cycle_id = self.store.create_rebalance_cycle(
+                    run_id=run_id,
+                    reason_tag=reason_tag,
+                    mode=self.rebalance_mode,
+                    reduce_only=reduce_only,
+                    target_count=target_count,
+                    started_at_utc=started_at,
+                    skip_fingerprint=fingerprint,
+                )
+                summary["cycle_id"] = cycle_id
+                for evaluation in evaluations:
+                    position_id = evaluation["position_id"]
+                    planned = evaluation["status"] == "PLANNED"
+                    action_id = self.store.add_rebalance_action(
+                        cycle_id=cycle_id,
+                        run_id=run_id,
+                        position_id=position_id,
+                        symbol=evaluation["symbol"],
+                        action_side=evaluation["side"],
+                        reduce_only=reduce_only,
+                        ref_price=evaluation["ref_price"],
+                        current_notional_usdt=evaluation["current_notional"],
+                        target_notional_usdt=evaluation["target_notional"],
+                        deviation_notional_usdt=evaluation["deviation_notional"],
+                        deadband_notional_usdt=evaluation["deadband_notional"],
+                        max_adjust_notional_usdt=evaluation["max_adjust_notional"],
+                        requested_adjust_notional_usdt=evaluation["requested_adjust_notional"],
+                        qty=evaluation["qty"],
+                        est_notional_usdt=evaluation["est_notional"],
+                        status=evaluation["status"],
+                        skip_reason=None if planned else evaluation["reason"],
+                    )
+                    if planned:
+                        action_id_by_position[position_id] = action_id
+                if reason is not None:
                     self.store.finalize_rebalance_cycle(cycle_id=cycle_id, summary=summary, skip_reason=reason)
-            except Exception as exc:  # noqa: BLE001
-                LOGGER.exception("Failed to finalize rebalance cycle row: %s", exc)
             return summary
 
         if target_count <= 0:
-            skip_reason = "INVALID_TARGET_COUNT"
-            return _finalize_and_return(skip_reason)
+            return record_cycle("INVALID_TARGET_COUNT")
 
         positions = self.store.list_open_positions()
         summary["open_positions"] = len(positions)
         if not positions:
-            skip_reason = "NO_OPEN_POSITIONS"
-            return _finalize_and_return(skip_reason)
+            return record_cycle("NO_OPEN_POSITIONS")
 
         risk_rows = self._get_all_position_risks()
         risk_map: Dict[str, Dict[str, Any]] = {
@@ -3396,13 +3430,11 @@ class Top10ShortStrategy:
         }
         equity_usdt = self._compute_account_equity_usdt(risk_rows=risk_rows)
         if equity_usdt <= 0:
-            skip_reason = "NON_POSITIVE_EQUITY"
-            return _finalize_and_return(skip_reason)
+            return record_cycle("NON_POSITIVE_EQUITY")
 
         target_gross_notional = equity_usdt * float(self.leverage) * self.rebalance_utilization
         if target_gross_notional <= 0:
-            skip_reason = "NON_POSITIVE_TARGET_GROSS_NOTIONAL"
-            return _finalize_and_return(skip_reason)
+            return record_cycle("NON_POSITIVE_TARGET_GROSS_NOTIONAL")
         target_notional_per_position = target_gross_notional / float(target_count)
         target_notional_by_position, virtual_slots = self._build_target_notional_map(
             positions=positions,
@@ -3416,7 +3448,6 @@ class Top10ShortStrategy:
 
         reduce_plans: List[RebalancePlan] = []
         increase_plans: List[RebalancePlan] = []
-        action_id_by_position: Dict[int, int] = {}
         for pos in positions:
             if len(reduce_plans) + len(increase_plans) >= self.rebalance_max_adjust_orders:
                 break
@@ -3427,42 +3458,7 @@ class Top10ShortStrategy:
                 target_notional=target_notional_by_position.get(position_id, target_notional_per_position),
                 reduce_only=reduce_only,
             )
-            if cycle_id is not None:
-                try:
-                    action_id = self.store.add_rebalance_action(
-                        cycle_id=cycle_id,
-                        run_id=run_id,
-                        position_id=position_id,
-                        symbol=str(pos.get("symbol") or ""),
-                        action_side=str(evaluation.get("side") or "") or None,
-                        reduce_only=reduce_only,
-                        ref_price=self._safe_float(evaluation.get("ref_price"), default=0.0) or None,
-                        current_notional_usdt=self._safe_float(evaluation.get("current_notional"), default=0.0),
-                        target_notional_usdt=self._safe_float(evaluation.get("target_notional"), default=0.0),
-                        deviation_notional_usdt=self._safe_float(evaluation.get("deviation_notional"), default=0.0),
-                        deadband_notional_usdt=self._safe_float(evaluation.get("deadband_notional"), default=0.0),
-                        max_adjust_notional_usdt=self._safe_float(
-                            evaluation.get("max_adjust_notional"),
-                            default=0.0,
-                        ),
-                        requested_adjust_notional_usdt=self._safe_float(
-                            evaluation.get("requested_adjust_notional"),
-                            default=0.0,
-                        ),
-                        qty=self._safe_float(evaluation.get("qty"), default=0.0),
-                        est_notional_usdt=self._safe_float(evaluation.get("est_notional"), default=0.0),
-                        status="PLANNED" if plan is not None else "SKIPPED",
-                        skip_reason=None if plan is not None else str(evaluation.get("reason") or "SKIPPED"),
-                    )
-                    if plan is not None:
-                        action_id_by_position[position_id] = action_id
-                except Exception as exc:  # noqa: BLE001
-                    LOGGER.exception(
-                        "Failed to write rebalance action row for position_id=%s symbol=%s: %s",
-                        position_id,
-                        pos.get("symbol"),
-                        exc,
-                    )
+            evaluations.append(evaluation)
             if plan is None:
                 continue
             if plan.side == "BUY":
@@ -3472,8 +3468,15 @@ class Top10ShortStrategy:
 
         summary["planned"] = len(reduce_plans) + len(increase_plans)
         if not summary["planned"]:
-            skip_reason = "NO_ADJUSTMENT_PLAN"
-            return _finalize_and_return(skip_reason)
+            return record_cycle("NO_ADJUSTMENT_PLAN")
+        try:
+            record_cycle(None)
+        except sqlite3.Error:
+            # Audit writes have always been best effort. A rolled-back batch
+            # leaves no valid action IDs for the execution results.
+            LOGGER.exception("Failed to persist rebalance plan for run_id=%s", run_id)
+            action_id_by_position.clear()
+            summary["cycle_id"] = None
 
         touched_position_ids: Set[int] = set()
         reduced_notional = 0.0
@@ -3569,7 +3572,12 @@ class Top10ShortStrategy:
 
         if touched_position_ids:
             self._refresh_exit_orders_for_positions(touched_position_ids)
-        return _finalize_and_return(skip_reason)
+        if summary["cycle_id"] is not None:
+            try:
+                self.store.finalize_rebalance_cycle(cycle_id=int(summary["cycle_id"]), summary=summary)
+            except sqlite3.Error:
+                LOGGER.exception("Failed to finalize rebalance cycle %s", summary["cycle_id"])
+        return summary
 
     def _build_rebalance_plan(
         self,
@@ -3577,7 +3585,7 @@ class Top10ShortStrategy:
         risk_map: Dict[str, Dict[str, Any]],
         target_notional: float,
         reduce_only: bool,
-    ) -> tuple[Optional[RebalancePlan], Dict[str, object]]:
+    ) -> tuple[Optional[RebalancePlan], RebalanceEvaluation]:
         return RebalanceCalculator.build_rebalance_plan(
             pos=pos,
             risk_map=risk_map,

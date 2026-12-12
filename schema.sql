@@ -307,6 +307,8 @@ CREATE TABLE IF NOT EXISTS rebalance_cycles (
     reduced_notional_usdt REAL NOT NULL DEFAULT 0,
     added_notional_usdt REAL NOT NULL DEFAULT 0,
     skip_reason TEXT,
+    skip_fingerprint BLOB,
+    observation_count INTEGER NOT NULL DEFAULT 1,
     started_at_utc TEXT NOT NULL,
     completed_at_utc TEXT,
     created_at_utc TEXT NOT NULL,
@@ -437,6 +439,7 @@ CREATE TABLE IF NOT EXISTS task_executions (
     started_at_utc TEXT NOT NULL,
     completed_at_utc TEXT,
     last_heartbeat_utc TEXT,
+    observation_count INTEGER NOT NULL DEFAULT 1,
     time_local TEXT,
     created_at_utc TEXT NOT NULL
 );

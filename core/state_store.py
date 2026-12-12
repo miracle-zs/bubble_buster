@@ -116,6 +116,9 @@ class StateStore:
             conn.execute("PRAGMA journal_mode = WAL")
             self._ensure_column(conn, "positions", "episode_id", "TEXT")
             self._ensure_column(conn, "order_attempts", "parent_attempt_id", "TEXT")
+            self._ensure_column(conn, "rebalance_cycles", "skip_fingerprint", "BLOB")
+            for table in ("rebalance_cycles", "task_executions"):
+                self._ensure_column(conn, table, "observation_count", "INTEGER NOT NULL DEFAULT 1")
             if schema_sql:
                 # The migration above normally adds these columns. Keep this guard
                 # for databases created concurrently between the two connections.
@@ -1286,6 +1289,22 @@ class StateStore:
             ).fetchone()
             return dict(row) if row is not None else None
 
+    def extend_skipped_rebalance(self, run_id: str, fingerprint: bytes) -> Optional[int]:
+        """Only the latest cycle for this run can extend a consecutive sequence."""
+        with self._connect_ctx() as conn:
+            row = conn.execute(
+                """
+                UPDATE rebalance_cycles
+                SET observation_count = observation_count + 1, completed_at_utc = ?
+                WHERE id = (
+                    SELECT id FROM rebalance_cycles WHERE run_id = ? ORDER BY id DESC LIMIT 1
+                ) AND skip_fingerprint = ? AND completed_at_utc IS NOT NULL
+                RETURNING id
+                """,
+                (utc_now_iso(), run_id, fingerprint),
+            ).fetchone()
+            return row["id"] if row is not None else None
+
     def create_rebalance_cycle(
         self,
         run_id: Optional[str],
@@ -1293,6 +1312,8 @@ class StateStore:
         mode: str,
         reduce_only: bool,
         target_count: int,
+        started_at_utc: Optional[str] = None,
+        skip_fingerprint: Optional[bytes] = None,
     ) -> int:
         now_iso = utc_now_iso()
         with self._connect_ctx() as conn:
@@ -1300,9 +1321,9 @@ class StateStore:
                 """
                 INSERT INTO rebalance_cycles (
                     run_id, reason_tag, mode, reduce_only, target_count,
-                    started_at_utc, created_at_utc
+                    started_at_utc, created_at_utc, skip_fingerprint
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     (run_id or "").strip() or None,
@@ -1310,8 +1331,9 @@ class StateStore:
                     (mode or "").strip()[:24] or "equal_risk",
                     _safe_bool_int(reduce_only),
                     int(target_count),
+                    started_at_utc or now_iso,
                     now_iso,
-                    now_iso,
+                    skip_fingerprint,
                 ),
             )
             return int(cursor.lastrowid)
@@ -2741,46 +2763,6 @@ class StateStore:
             ),
         )
 
-    def _ensure_task_executions_table(self, conn: sqlite3.Connection) -> None:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS task_executions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                account_id TEXT NOT NULL DEFAULT 'default',
-                task_name TEXT NOT NULL,
-                task_cycle TEXT,
-                status TEXT NOT NULL,
-                attempt INTEGER NOT NULL DEFAULT 1,
-                summary TEXT,
-                payload_json TEXT,
-                error TEXT,
-                started_at_utc TEXT NOT NULL,
-                completed_at_utc TEXT,
-                last_heartbeat_utc TEXT,
-                time_local TEXT,
-                created_at_utc TEXT NOT NULL
-            );
-            """
-        )
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_task_executions_account_task_id
-                ON task_executions(account_id, task_name, id DESC);
-            """
-        )
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_task_executions_account_cycle
-                ON task_executions(account_id, task_name, task_cycle);
-            """
-        )
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_task_executions_created
-                ON task_executions(created_at_utc DESC);
-            """
-        )
-
     def record_task_execution(
         self,
         task_name: str,
@@ -2795,16 +2777,34 @@ class StateStore:
         time_local: Optional[str] = None,
         error: Optional[str] = None,
         account_id: Optional[str] = None,
+        merge_identical: bool = False,
     ) -> int:
         target_account = (account_id or self.account_id or "default").strip() or "default"
         now_iso = utc_now_iso()
         started = started_at_utc or now_iso
         completed = completed_at_utc
         heartbeat = last_heartbeat_utc or completed or started
-        payload_str = json.dumps(payload, ensure_ascii=False) if payload is not None else None
+        payload_str = json.dumps(payload, ensure_ascii=False, sort_keys=merge_identical) if payload is not None else None
 
         with self._connect_ctx() as conn:
-            self._ensure_task_executions_table(conn)
+            if merge_identical and task_cycle and error is None:
+                row = conn.execute(
+                    """
+                    UPDATE task_executions
+                    SET observation_count = observation_count + 1,
+                        completed_at_utc = ?, last_heartbeat_utc = ?, time_local = ?
+                    WHERE id = (
+                        SELECT id FROM task_executions
+                        WHERE account_id = ? AND task_name = ? ORDER BY id DESC LIMIT 1
+                    ) AND task_cycle = ? AND status = ? AND attempt = ?
+                      AND summary IS ? AND payload_json = ? AND error IS NULL
+                    RETURNING id
+                    """,
+                    (completed, heartbeat, time_local, target_account, task_name, task_cycle,
+                     status, attempt, summary, payload_str),
+                ).fetchone()
+                if row is not None:
+                    return row["id"]
             cur = conn.execute(
                 """
                 INSERT INTO task_executions (
@@ -2836,7 +2836,6 @@ class StateStore:
         account_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         with self._connect_ctx() as conn:
-            self._ensure_task_executions_table(conn)
             if account_id:
                 target_account = account_id.strip()
                 rows = conn.execute(
@@ -2865,6 +2864,7 @@ class StateStore:
                         "account_id": row["account_id"],
                         "task_name": tname,
                         "task_cycle": row["task_cycle"],
+                        "observation_count": row["observation_count"],
                         "status": row["status"],
                         "summary": row["summary"] or "--",
                         "time_local": row["time_local"],
@@ -2900,6 +2900,7 @@ class StateStore:
                         "account_id": aid,
                         "task_name": tname,
                         "task_cycle": row["task_cycle"],
+                        "observation_count": row["observation_count"],
                         "status": row["status"],
                         "summary": row["summary"] or "--",
                         "time_local": row["time_local"],
@@ -2917,7 +2918,6 @@ class StateStore:
         limit: int = 100,
     ) -> List[Dict[str, Any]]:
         with self._connect_ctx() as conn:
-            self._ensure_task_executions_table(conn)
             clauses = []
             params: List[Any] = []
             if account_id:
@@ -2943,6 +2943,7 @@ class StateStore:
                     "account_id": row["account_id"],
                     "task_name": row["task_name"],
                     "task_cycle": row["task_cycle"],
+                    "observation_count": row["observation_count"],
                     "status": row["status"],
                     "attempt": row["attempt"],
                     "summary": row["summary"],

@@ -757,8 +757,20 @@ class StrategyRuntimeService:
         if error is None and status == "FAILED" and isinstance(payload, dict) and payload.get("error"):
             error = str(payload.get("error"))
 
+        waiting = (
+            task_name == "entry"
+            and isinstance(payload, dict)
+            and payload.get("status") == "WAITING"
+            and bool(payload.get("run_id"))
+            and not any(
+                payload.get(key)
+                for key in ("error", "errors", "failed", "entry_failed", "exit_setup_failed",
+                            "scale_in_failed", "scale_in_added")
+            )
+        )
         try:
             store.record_task_execution(
+                merge_identical=waiting,
                 task_name=task_name,
                 task_cycle=task_cycle,
                 status=status,

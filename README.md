@@ -322,12 +322,20 @@ protection_exempt_symbols = XAUUSDT
 - `exchange_order_state`：User Stream 驱动的本地订单状态。
 - `binance_income_records` / `binance_user_trades`：readonly 原始增量统计账本。
 - `daily_open_prices` / `market_data_cache`：UTC 日开盘、ticker 与 `exchangeInfo` 缓存。
-- `rebalance_cycles`：每次再平衡周期汇总（目标/执行结果/跳过原因）。
+- `rebalance_cycles`：再平衡周期汇总（目标/执行结果/跳过原因）。
 - `rebalance_actions`：再平衡逐仓动作明细（偏离度/调整量/结果）。
 - `equity_recovery_events`：旧版 24h 低点反弹止盈触发事件（窗口最低点、触发权益、减仓结果与明细）。
 - `locks`：运行时状态表；旧版反弹止盈使用 `equity_recovery_take_profit_v1`，每日 08:00 基准组合移动止盈使用 `portfolio_take_profit_v2` 记录当前周期的基准、峰值、移动触发线、触发权益、逐币组合限价单计划、订单状态、平仓完成状态与通知去重状态。
 `cycle_key` 语义：触发后定义为“触发时刻（新的窗口起点）”。
 `window_start_utc` 语义：下一轮 24h 窗口起点锚点（与 rolling 24h 取更晚者）。
+
+### 重复观察记录
+
+同一轮入场中，连续相同的等待结果和没有调整计划的再平衡结果合并存储。每次仍重新计算。任务状态变化、失败、加仓和有订单计划的再平衡分别保留。交易和成交明细不合并。
+
+`task_executions` 和 `rebalance_cycles` 的 `observation_count` 包含首次观察，历史记录默认值为 1。`started_at_utc` 和 `completed_at_utc` 保留首次开始和末次完成时间，中间每次轮询的时间无法单独还原。统计跳过的动作时，按所属周期的观察次数加权。寻优 SQL 按首次时间归入统计区间。
+
+首次运行通过 `StateStore.init_schema()` 添加字段，已有记录不做回溯合并。合并写入使用 SQLite 3.35 及以上版本的 `RETURNING`。
 
 ---
 

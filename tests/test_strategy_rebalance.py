@@ -1,8 +1,11 @@
 import importlib.util
+import sqlite3
 import sys
+import tempfile
 import types
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 if importlib.util.find_spec("requests") is None:
@@ -34,6 +37,7 @@ if importlib.util.find_spec("requests") is None:
     sys.modules["requests.adapters"] = adapters_stub
 
 from core.entry_structure_protection import EntryStructureProtection
+from core.state_store import StateStore
 from core.storage.models import RunState
 from core.strategy import MarketRankScanner
 from core.strategy_top10_short import EntryStructureWindow, RankEntry, ReadyEntry, Top10ShortStrategy
@@ -260,6 +264,53 @@ class StrategyRebalanceTest(unittest.TestCase):
         self.assertEqual(int(summary["adjusted"]), 2)
         self.assertEqual(client.create_order.call_count, 2)
         self.assertEqual(client.create_order.call_args_list[1].kwargs["side"], "SELL")
+
+    def test_only_consecutive_identical_skips_share_a_cycle(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            db = str(Path(directory) / "state.db")
+            store = StateStore(db, str(Path(__file__).resolve().parents[1] / "schema.sql"))
+            store.init_schema()
+            run, _ = store.create_run("2026-12-12")
+            other, _ = store.create_run("2026-12-13")
+            store.insert_position(run, "AUSDT", "SHORT", 10, 10, None, None, 12,
+                                  None, None, None, None, "2026-12-12", "2026-12-14")
+            client = MagicMock()
+            client.get_balance.return_value = [{"asset": "USDT", "balance": "55"}]
+            client.normalize_order_qty.side_effect = lambda _, notional, price: notional / price
+            strategy = self._build_strategy(client, store)
+            strategy.exit_executor.close_market_order = MagicMock(return_value={"orderId": 11})
+            strategy._sync_position_after_adjustment = MagicMock(return_value=False)
+            for i, price in enumerate([10, 10, 10.1, 10, 20, 20, 10, 10]):
+                client.get_position_risk.return_value = [
+                    {"symbol": "AUSDT", "positionAmt": "-10", "markPrice": str(price)}
+                ]
+                timestamp = f"2026-12-12T13:00:0{i}+00:00"
+                with patch("core.state_store.utc_now_iso", return_value=timestamp), patch.object(
+                    strategy, "_utc_now_iso", return_value=timestamp
+                ):
+                    strategy._rebalance_to_target(1, True, "pre", other if i == 7 else run)
+            self.assertEqual(client.get_position_risk.call_count, 8)
+            self.assertEqual(strategy.exit_executor.close_market_order.call_count, 2)
+            with sqlite3.connect(db) as conn:
+                rows = conn.execute(
+                    "SELECT observation_count, started_at_utc, completed_at_utc, adjusted_count "
+                    "FROM rebalance_cycles ORDER BY id"
+                ).fetchall()
+                self.assertEqual([row[0] for row in rows], [2, 1, 1, 1, 1, 1, 1])
+                self.assertEqual(rows[0][1:3], ("2026-12-12T13:00:00+00:00", "2026-12-12T13:00:01+00:00"))
+                self.assertEqual([row[3] for row in rows], [0, 0, 0, 1, 1, 0, 0])
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM rebalance_actions").fetchone()[0], 7)
+
+            client.get_position_risk.return_value[0]["markPrice"] = "20"
+            with patch.object(store, "add_rebalance_action", side_effect=sqlite3.OperationalError("write failed")), \
+                    patch.object(store, "update_rebalance_action_result") as update, \
+                    self.assertLogs("core.strategy_top10_short", level="ERROR"):
+                result = strategy._rebalance_to_target(1, True, "pre", run)
+            self.assertIsNone(result["cycle_id"])
+            self.assertEqual(result["adjusted"], 1)
+            update.assert_not_called()
+            with sqlite3.connect(db) as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM rebalance_cycles").fetchone()[0], 7)
 
     def test_rebalance_skips_when_within_deadband(self) -> None:
         client = MagicMock()

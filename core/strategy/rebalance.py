@@ -6,7 +6,7 @@ import math
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from core.strategy.models import RebalancePlan
+from core.strategy.models import RebalanceEvaluation, RebalancePlan
 
 
 class RebalanceCalculator:
@@ -93,11 +93,11 @@ class RebalanceCalculator:
         max_single_adjust_pct: float,
         min_adjust_notional_usdt: float,
         normalize_qty_fn: Callable[[str, float, float], float],
-    ) -> Tuple[Optional[RebalancePlan], Dict[str, object]]:
+    ) -> Tuple[Optional[RebalancePlan], RebalanceEvaluation]:
         """Evaluate a position and construct a RebalancePlan if adjustment is needed."""
         position_id = int(pos["id"])
         symbol = str(pos["symbol"])
-        evaluation: Dict[str, object] = {
+        evaluation: RebalanceEvaluation = {
             "position_id": position_id,
             "symbol": symbol,
             "status": "SKIPPED",
