@@ -43,6 +43,34 @@ class MarketFillReconcilerTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
+    def test_missing_fill_matches_priced_event_or_same_position_and_order(self) -> None:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.executemany(
+                """INSERT INTO order_events
+                   (id, account_id, position_id, symbol, order_id, side, status, event_time_utc)
+                   VALUES (?, ?, ?, 'BTCUSDT', ?, ?, ?, '2026-07-18T01:00:00+00:00')""",
+                [
+                    (1, "acc01", self.position_id, 101, "BUY", "FILLED"),
+                    (2, "acc01", self.position_id, 101, "BUY", "POSITION_RECONCILED"),
+                    (3, "acc01", self.position_id, 102, "buy", "filled"),
+                    (4, "acc01", None, 101, "BUY", "POSITION_RECONCILED"),
+                    (5, "acc01", self.position_id, None, "BUY", "FILLED"),
+                    (6, "acc02", None, 103, "BUY", "FILLED"),
+                    (7, "acc01", self.position_id, 104, "SELL", "FILLED"),
+                    (8, "acc01", self.position_id, 105, "BUY", "NEW"),
+                ],
+            )
+            conn.executemany(
+                """INSERT INTO fills
+                   (order_event_id, position_id, order_id, symbol, executed_qty, realized_pnl,
+                    event_time_utc, created_at_utc)
+                   VALUES (?, ?, ?, 'BTCUSDT', 1, ?, '2026-07-18', '2026-07-18')""",
+                [(1, self.position_id, 101, 0), (3, self.position_id, 102, None), (5, self.position_id, None, 2)],
+            )
+        missing = self.store.list_market_order_events_missing_realized_fill()
+        self.assertEqual([row["order_event_id"] for row in missing], [4, 3])
+        self.assertEqual(self.store.list_market_order_events_missing_realized_fill(limit=1), missing[:1])
+
     def test_records_user_trade_price_and_realized_pnl_immediately(self) -> None:
         client = MagicMock()
         client.get_user_trades.return_value = [

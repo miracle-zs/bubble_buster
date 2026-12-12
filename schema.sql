@@ -63,6 +63,10 @@ CREATE TABLE IF NOT EXISTS order_events (
 CREATE INDEX IF NOT EXISTS idx_order_events_position ON order_events(position_id);
 CREATE INDEX IF NOT EXISTS idx_order_events_symbol ON order_events(symbol);
 CREATE INDEX IF NOT EXISTS idx_order_events_account_id_id ON order_events(account_id, id);
+CREATE INDEX IF NOT EXISTS idx_order_events_close
+    ON order_events(account_id, id DESC, position_id, order_id)
+    WHERE UPPER(COALESCE(side, '')) = 'BUY'
+      AND UPPER(COALESCE(status, '')) IN ('FILLED', 'POSITION_RECONCILED');
 CREATE INDEX IF NOT EXISTS idx_order_events_position_order_id_id ON order_events(position_id, order_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_order_events_position_side_status_id ON order_events(position_id, side, status, id DESC);
 
@@ -373,6 +377,8 @@ CREATE TABLE IF NOT EXISTS fills (
 CREATE INDEX IF NOT EXISTS idx_fills_time ON fills(event_time_utc);
 CREATE INDEX IF NOT EXISTS idx_fills_symbol_time ON fills(symbol, event_time_utc);
 CREATE INDEX IF NOT EXISTS idx_fills_position ON fills(position_id);
+CREATE INDEX IF NOT EXISTS idx_fills_priced_event
+    ON fills(order_event_id) WHERE realized_pnl IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_fills_priced_position
     ON fills(position_id, event_time_utc, id, realized_pnl, commission, commission_asset)
     WHERE realized_pnl IS NOT NULL;

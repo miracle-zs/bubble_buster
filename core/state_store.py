@@ -1201,6 +1201,8 @@ class StateStore:
             return row is not None
 
     def list_market_order_events_missing_realized_fill(self, limit: int = 20) -> List[Dict[str, Any]]:
+        # Check the priced event index first. Only unmatched events need the
+        # position/order lookup for fills recorded under a different event.
         with self._connect_ctx() as conn:
             rows = conn.execute(
                 """
@@ -1215,23 +1217,21 @@ class StateStore:
                     oe.status,
                     oe.event_time_utc,
                     oe.raw_json
-                FROM order_events oe
-                LEFT JOIN positions p ON p.id = oe.position_id
+                FROM order_events oe INDEXED BY idx_order_events_close
                 WHERE oe.account_id = ?
                   AND UPPER(COALESCE(oe.side, '')) = 'BUY'
                   AND UPPER(COALESCE(oe.status, '')) IN ('FILLED', 'POSITION_RECONCILED')
                   AND NOT EXISTS (
                       SELECT 1
+                      FROM fills f INDEXED BY idx_fills_priced_event
+                      WHERE f.order_event_id = oe.id
+                        AND f.realized_pnl IS NOT NULL
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1
                       FROM fills f
-                      WHERE (
-                            f.order_event_id = oe.id
-                            OR (
-                            oe.position_id IS NOT NULL
-                            AND f.position_id = oe.position_id
-                            AND oe.order_id IS NOT NULL
-                            AND f.order_id = oe.order_id
-                            )
-                         )
+                      WHERE f.position_id = oe.position_id
+                        AND f.order_id = oe.order_id
                         AND f.realized_pnl IS NOT NULL
                   )
                 ORDER BY oe.id DESC
@@ -3328,9 +3328,10 @@ class StateStore:
     def list_in_flight_market_exit_attempts(self) -> List[Dict[str, Any]]:
         """List acknowledged or partially filled market exits that need status reconciliation."""
         with self._connect_ctx() as conn:
+            # SQLite otherwise scans the account's full exchange-order history on each tick.
             rows = conn.execute(
                 """
-                SELECT a.* FROM order_attempts a
+                SELECT a.* FROM order_attempts a INDEXED BY idx_order_attempts_status
                 JOIN order_intents i ON i.intent_id = a.intent_id AND i.account_id = a.account_id
                 WHERE a.account_id = ?
                   AND a.status IN ('ACKNOWLEDGED', 'PARTIALLY_FILLED')

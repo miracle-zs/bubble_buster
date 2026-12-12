@@ -17,6 +17,23 @@ class StateStoreTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
+    def test_in_flight_market_exits_filter_account_scope_type_and_status(self) -> None:
+        for key, account, scope, order_type, status in [
+            ("ack", "a", "POSITION", "MARKET", "ACKNOWLEDGED"),
+            ("partial", "a", "EXIT", "MARKET", "PARTIALLY_FILLED"),
+            ("entry", "a", "ENTRY", "MARKET", "ACKNOWLEDGED"),
+            ("limit", "a", "EXIT", "LIMIT", "PARTIALLY_FILLED"),
+            ("done", "a", "EXIT", "MARKET", "FILLED"),
+            ("other", "b", "EXIT", "MARKET", "ACKNOWLEDGED"),
+        ]:
+            store = self.store.scoped(account)
+            store.save_order_intent(key, key, "BTCUSDT", "BUY", order_type, intent_scope=scope)
+            store.save_order_attempt(key, key, "BTCUSDT", key, status=status)
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("UPDATE order_attempts SET created_at_utc = '2020-01-01' WHERE attempt_id = 'partial'")
+        attempts = self.store.scoped("a").list_in_flight_market_exit_attempts()
+        self.assertEqual([row["attempt_id"] for row in attempts], ["partial", "ack"])
+
     def test_create_run_idempotent_by_trade_day(self) -> None:
         run1, created1 = self.store.create_run("2026-02-13")
         run2, created2 = self.store.create_run("2026-02-13")
