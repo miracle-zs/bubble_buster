@@ -1076,20 +1076,23 @@ class DashboardDataProvider:
             ).fetchone()
             if table_check is None:
                 return {}
-            placeholders = ",".join("?" for _ in account_ids)
+            # Seek the newest row for each displayed task using (account_id, task_name, id DESC).
+            task_names = list(self._task_status_template())
+            accounts = ",".join("(?)" for _ in account_ids)
+            tasks = ",".join("(?)" for _ in task_names)
             rows = self._query_rows(
                 conn,
                 f"""
+                WITH accounts(aid) AS (VALUES {accounts}), tasks(name) AS (VALUES {tasks})
                 SELECT t.account_id, t.task_name, t.status, t.summary, t.time_local
-                FROM task_executions t
-                INNER JOIN (
-                    SELECT account_id, task_name, MAX(id) AS max_id
-                    FROM task_executions
-                    WHERE account_id IN ({placeholders})
-                    GROUP BY account_id, task_name
-                ) m ON t.id = m.max_id
+                FROM accounts CROSS JOIN tasks
+                JOIN task_executions t ON t.id = (
+                    SELECT id FROM task_executions
+                    WHERE account_id = accounts.aid AND task_name = tasks.name
+                    ORDER BY id DESC LIMIT 1
+                )
                 """,
-                tuple(account_ids),
+                (*account_ids, *task_names),
             )
             result: Dict[str, Dict[str, Dict[str, Any]]] = {}
             for row in rows:
@@ -1498,9 +1501,9 @@ class DashboardDataProvider:
             SELECT
                 oe.id, r.account_id, p.run_id, oe.position_id, oe.symbol,
                 oe.client_order_id, oe.event_time_utc, oe.raw_json
-            FROM order_events oe
-            INNER JOIN positions p ON p.id = oe.position_id
+            FROM positions p
             INNER JOIN runs r ON r.run_id = p.run_id
+            CROSS JOIN order_events oe ON oe.position_id = p.id
             WHERE p.run_id IN ({placeholders})
               AND (
                     LOWER(COALESCE(oe.client_order_id, '')) LIKE 't10s-ent-%'
@@ -2069,29 +2072,48 @@ class DashboardDataProvider:
         stats.update(self._load_all_time_account_pnl(conn, account_id=account_id))
         return curve, stats
 
+    @staticmethod
+    def _empty_trade_stats(now_utc: datetime) -> Dict[str, Optional[float | str]]:
+        return {
+            "as_of_utc": now_utc.replace(microsecond=0).isoformat(),
+            "closed_trades_priced": 0,
+            "realized_fill_count": 0,
+            "wins": 0,
+            "losses": 0,
+            "breakeven": 0,
+            "win_rate_pct": 0.0,
+            "gross_profit": 0.0,
+            "gross_loss_abs": 0.0,
+            "avg_win": 0.0,
+            "avg_loss_abs": 0.0,
+            "profit_factor": None,
+            "avg_win_loss_ratio": None,
+            "trade_realized_pnl": 0.0,
+            "trading_fees_usdt": 0.0,
+            "net_trade_pnl": 0.0,
+            "unpriced_closed_positions": 0,
+        }
+
     def _load_trade_outcome_stats(
         self,
         conn: sqlite3.Connection,
         now_utc: datetime,
         account_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        params: List[Any] = []
-        where_sql = "WHERE f.realized_pnl IS NOT NULL"
-        if account_id:
-            where_sql += " AND r.account_id = ?"
-            params.append(account_id)
-        rows = self._query_rows(
-            conn,
+        # Filter positions before probing fills. Scanning fills in time order
+        # would read every other account's trades to avoid sorting this account.
+        account_filter = "AND r.account_id = ?" if account_id else ""
+        params = (account_id,) if account_id else ()
+        rows = conn.execute(
             f"""
-            SELECT
-                f.id, f.realized_pnl, f.commission, f.commission_asset
-            FROM fills f
-            JOIN positions p ON p.id = f.position_id
-            JOIN runs r ON r.run_id = p.run_id
-            {where_sql}
+            SELECT f.realized_pnl, f.commission, f.commission_asset
+            FROM runs r
+            JOIN positions p ON p.run_id = r.run_id
+            CROSS JOIN fills f ON f.position_id = p.id
+            WHERE f.realized_pnl IS NOT NULL {account_filter}
             ORDER BY f.event_time_utc ASC, f.id ASC
             """,
-            tuple(params),
+            params,
         )
 
         cumulative_trade_pnl = 0.0
@@ -2102,13 +2124,11 @@ class DashboardDataProvider:
         gross_profit = 0.0
         gross_loss_abs = 0.0
 
-        for row in rows:
-            pnl = self._safe_float(row.get("realized_pnl")) or 0.0
+        for realized_pnl, fee, asset in rows:
+            pnl = float(realized_pnl)
             cumulative_trade_pnl += pnl
-            commission_asset = str(row.get("commission_asset") or "").upper()
-            commission = self._safe_float(row.get("commission")) or 0.0
-            if commission_asset == "USDT":
-                trading_fees_usdt += commission
+            if str(asset or "").upper() == "USDT":
+                trading_fees_usdt += float(fee or 0.0)
             if pnl > 0:
                 wins += 1
                 gross_profit += pnl
@@ -2124,17 +2144,12 @@ class DashboardDataProvider:
         avg_loss_abs = (gross_loss_abs / losses) if losses > 0 else 0.0
         profit_factor = (gross_profit / gross_loss_abs) if gross_loss_abs > 0 else None
         avg_win_loss_ratio = (avg_win / avg_loss_abs) if (avg_loss_abs > 0 and avg_win > 0) else None
-        missing_realized_params: List[Any] = []
-        missing_realized_where = "WHERE p.status NOT IN ('OPEN', 'PENDING_EXIT_SETUP')"
-        if account_id:
-            missing_realized_where += " AND r.account_id = ?"
-            missing_realized_params.append(account_id)
         missing_realized_row = conn.execute(
             f"""
             SELECT COUNT(*) AS count
             FROM positions p
             JOIN runs r ON r.run_id = p.run_id
-            {missing_realized_where}
+            WHERE p.status NOT IN ('OPEN', 'PENDING_EXIT_SETUP') {account_filter}
               AND NOT EXISTS (
                   SELECT 1
                   FROM fills f
@@ -2142,7 +2157,7 @@ class DashboardDataProvider:
                     AND f.realized_pnl IS NOT NULL
               )
             """,
-            tuple(missing_realized_params),
+            params,
         ).fetchone()
         missing_realized_positions = int(missing_realized_row["count"] if missing_realized_row else 0)
         return {
@@ -2337,26 +2352,10 @@ class DashboardDataProvider:
 
         curve = self._resample_curve(curve, max_points)
         dd = self._apply_drawdown(curve)
-        trade_stats = {
-            "closed_trades_priced": 0,
-            "realized_fill_count": 0,
-            "wins": 0,
-            "losses": 0,
-            "breakeven": 0,
-            "win_rate_pct": 0.0,
-            "gross_profit": 0.0,
-            "gross_loss_abs": 0.0,
-            "avg_win": 0.0,
-            "avg_loss_abs": 0.0,
-            "profit_factor": None,
-            "avg_win_loss_ratio": None,
-            "trade_realized_pnl": 0.0,
-            "trading_fees_usdt": 0.0,
-            "net_trade_pnl": 0.0,
-            "unpriced_closed_positions": 0,
-        }
-        if include_trade_stats:
-            trade_stats = self._load_trade_outcome_stats(conn, now_utc, account_id=account_id)
+        trade_stats = (
+            self._load_trade_outcome_stats(conn, now_utc, account_id=account_id)
+            if include_trade_stats else self._empty_trade_stats(now_utc)
+        )
         stats = {
             "wallet_balance_usdt": round(wallet_balance_usdt, 8) if wallet_balance_usdt is not None else None,
             "total_realized_pnl": round(float(curve[-1]["cum_pnl"]), 8),
@@ -2586,37 +2585,31 @@ class DashboardDataProvider:
                     ),
                     ((scoped_account,) if scoped_account else ()),
                 ).fetchone()
+                # Scoped events and fills are joined through runs. Cash flows are independent.
+                has_runs = latest_run is not None or scoped_account is None
                 if latest_run is not None:
                     data["latest_run"] = dict(latest_run)
                     data["summary"]["last_run_status"] = latest_run["status"]
 
-                summary_row = conn.execute(
-                    """
-                    SELECT
-                        SUM(CASE WHEN p.status = 'OPEN' THEN 1 ELSE 0 END) AS open_positions,
-                        COUNT(DISTINCT CASE WHEN p.status = 'OPEN' THEN p.symbol END) AS open_symbols,
-                        SUM(CASE WHEN p.status = 'OPEN' AND p.last_error IS NOT NULL AND TRIM(p.last_error) != '' THEN 1 ELSE 0 END) AS recent_errors
-                    FROM positions p
-                    LEFT JOIN runs r ON r.run_id = p.run_id
-                    WHERE (? IS NULL OR r.account_id = ?)
-                    """,
-                    (scoped_account, scoped_account),
-                ).fetchone()
-                if summary_row is not None:
-                    data["summary"]["open_positions"] = int(summary_row["open_positions"] or 0)
-                    data["summary"]["open_symbols"] = int(summary_row["open_symbols"] or 0)
-                    data["summary"]["recent_errors"] = int(summary_row["recent_errors"] or 0)
-                if self._is_readonly_account(scoped_account):
-                    data["summary"]["open_positions"] = len(readonly_live_positions)
-                    data["summary"]["open_symbols"] = len(
-                        {
-                            str(row.get("symbol") or "").strip()
-                            for row in readonly_live_positions
-                            if row.get("symbol")
-                        }
+                if has_runs:
+                    summary_row = conn.execute(
+                        """
+                        SELECT
+                            COUNT(*) AS open_positions,
+                            COUNT(DISTINCT p.symbol) AS open_symbols,
+                            SUM(CASE WHEN p.last_error IS NOT NULL AND TRIM(p.last_error) != '' THEN 1 ELSE 0 END) AS recent_errors
+                        FROM positions p
+                        LEFT JOIN runs r ON r.run_id = p.run_id
+                        WHERE p.status = 'OPEN' AND (? IS NULL OR r.account_id = ?)
+                        """,
+                        (scoped_account, scoped_account),
+                    ).fetchone()
+                    if not self._is_readonly_account(scoped_account):
+                        data["summary"]["open_positions"] = summary_row["open_positions"]
+                        data["summary"]["open_symbols"] = summary_row["open_symbols"]
+                    data["summary"]["recent_errors"] = max(
+                        data["summary"]["recent_errors"], summary_row["recent_errors"] or 0
                     )
-                    if data.get("live_position_error"):
-                        data["summary"]["recent_errors"] = max(data["summary"]["recent_errors"], 1)
 
                 if scoped_account and not self._is_readonly_account(scoped_account):
                     data["portfolio_loss_cut"] = self._load_portfolio_loss_cut_state(
@@ -2695,27 +2688,10 @@ class DashboardDataProvider:
                         position.pop("_tp_client_order_id", None)
                         position.pop("_sl_client_order_id", None)
 
-                    data["events"] = self._query_rows(
-                        conn,
-                        """
-                        SELECT
-                            oe.id, oe.position_id, oe.symbol, oe.order_id, oe.client_order_id,
-                            oe.type, oe.side, oe.price, oe.qty, oe.status,
-                            oe.event_time_utc,
-                            p.status AS position_status,
-                            p.close_reason AS position_close_reason
-                        FROM order_events oe
-                        LEFT JOIN positions p ON p.id = oe.position_id
-                        LEFT JOIN runs r ON r.run_id = p.run_id
-                        WHERE (? IS NULL OR r.account_id = ?)
-                        ORDER BY oe.id DESC
-                        LIMIT 120
-                        """,
-                        (scoped_account, scoped_account),
-                    )
+                    cashflow_filter = "WHERE account_id = ?" if scoped_account else ""
                     data["cashflow_events"] = self._query_rows(
                         conn,
-                        """
+                        f"""
                         SELECT MIN(id) AS id,
                                MAX(event_time_utc) AS event_time_utc,
                                asset,
@@ -2725,24 +2701,42 @@ class DashboardDataProvider:
                                tran_id,
                                info
                         FROM cashflow_events
-                        WHERE (? IS NULL OR account_id = ?)
+                        {cashflow_filter}
                         GROUP BY account_id, COALESCE(NULLIF(tran_id, ''), unique_key)
                         ORDER BY event_time_utc DESC, id DESC
                         LIMIT 80
                         """,
-                        (scoped_account, scoped_account),
+                        (scoped_account,) if scoped_account else (),
                     )
-                    data["unpriced_closed_details"] = self._list_unpriced_closed_positions(
-                        conn,
-                        limit=120,
-                        account_id=scoped_account,
-                    )
+                    if has_runs:
+                        data["events"] = self._query_rows(
+                            conn,
+                            """
+                            SELECT
+                                oe.id, oe.position_id, oe.symbol, oe.order_id, oe.client_order_id,
+                                oe.type, oe.side, oe.price, oe.qty, oe.status,
+                                oe.event_time_utc,
+                                p.status AS position_status,
+                                p.close_reason AS position_close_reason
+                            FROM order_events oe
+                            LEFT JOIN positions p ON p.id = oe.position_id
+                            LEFT JOIN runs r ON r.run_id = p.run_id
+                            WHERE (? IS NULL OR r.account_id = ?)
+                            ORDER BY oe.id DESC
+                            LIMIT 120
+                            """,
+                            (scoped_account, scoped_account),
+                        )
+                        data["unpriced_closed_details"] = self._list_unpriced_closed_positions(
+                            conn,
+                            limit=120,
+                            account_id=scoped_account,
+                        )
 
                 if include_trade_stats and not include_curves:
-                    data["trade_outcome_stats"] = self._load_trade_outcome_stats(
-                        conn,
-                        now_utc,
-                        account_id=scoped_account,
+                    data["trade_outcome_stats"] = (
+                        self._load_trade_outcome_stats(conn, now_utc, account_id=scoped_account)
+                        if has_runs else self._empty_trade_stats(now_utc)
                     )
 
                 if include_curves and (include_strategy_curve or include_balance_curve):

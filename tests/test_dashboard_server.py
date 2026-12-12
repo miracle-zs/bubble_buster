@@ -56,6 +56,45 @@ class DashboardServerTest(unittest.TestCase):
         self.assertEqual([row["wallet_balance_usdt"] for row in rows], [90, 200])
         self.assertTrue(any("idx_wallet_snapshots_account_id_id" in str(tuple(row)) for row in plan))
 
+    def test_snapshot_without_runs_keeps_cashflows_and_skips_trade_history(self) -> None:
+        provider = DashboardDataProvider(self.db_path, self.log_file, "UTC", 7, 40)
+        for account, amount in (("acc01", 10.0), ("acc02", 20.0)):
+            self.store.scoped(account).add_cashflow_event(
+                "2026-01-01T00:00:00+00:00", "USDT", amount, "TRANSFER"
+            )
+        self.store.scoped("acc02").create_run("2026-01-01")
+        with patch.object(provider, "_load_trade_outcome_stats") as stats, patch.object(
+            provider, "_list_unpriced_closed_positions"
+        ) as unpriced:
+            snapshot = provider.snapshot(account_id="acc01", include_curves=False)
+        stats.assert_not_called()
+        unpriced.assert_not_called()
+        self.assertNotIn("db_error", snapshot)
+        self.assertEqual([row["amount"] for row in snapshot["cashflow_events"]], [10.0])
+        self.assertEqual(snapshot["events"], [])
+        timestamp = datetime.fromisoformat(snapshot["generated_at_utc"])
+        with provider._connect_ctx() as conn:
+            expected = provider._load_trade_outcome_stats(conn, timestamp, "acc01")
+        self.assertEqual(snapshot["trade_outcome_stats"], expected)
+
+    def test_latest_displayed_tasks_seek_by_account_task_and_id(self) -> None:
+        provider = DashboardDataProvider(self.db_path, self.log_file, "UTC", 7, 40)
+        for account, summary in (("acc01", "old"), ("acc02", "other"), ("acc01", "new")):
+            self.store.record_task_execution(
+                account_id=account, task_name="manage", status="SUCCESS", summary=summary,
+            )
+        with provider._connect_ctx() as conn:
+            statements: list[str] = []
+            conn.set_trace_callback(statements.append)
+            tasks = provider._latest_task_executions_from_db(conn, ["acc01", "acc02", "acc03"])
+            query = next(sql for sql in statements if "FROM task_executions" in sql)
+            plan = conn.execute("EXPLAIN QUERY PLAN " + query).fetchall()
+        self.assertEqual(tasks["acc01"]["manage"]["summary"], "new")
+        self.assertEqual(tasks["acc02"]["manage"]["summary"], "other")
+        self.assertNotIn("acc03", tasks)
+        self.assertTrue(any("idx_task_executions_account_task_id" in row["detail"]
+                            and "task_name=?" in row["detail"] for row in plan))
+
     def test_snapshot_contains_runs_positions_events(self) -> None:
         run_id, _ = self.store.create_run("2026-02-13")
         self.store.finalize_run(run_id, "SUCCESS", "done")

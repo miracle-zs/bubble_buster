@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS positions (
     FOREIGN KEY(run_id) REFERENCES runs(run_id)
 );
 
+CREATE INDEX IF NOT EXISTS idx_positions_run ON positions(run_id);
 CREATE INDEX IF NOT EXISTS idx_positions_status ON positions(status);
 CREATE INDEX IF NOT EXISTS idx_positions_symbol_status ON positions(symbol, status);
 CREATE INDEX IF NOT EXISTS idx_positions_status_opened ON positions(status, opened_at_utc);
