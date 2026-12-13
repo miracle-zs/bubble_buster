@@ -140,6 +140,11 @@ class UnitOfWork:
                 try:
                     self.conn.commit()
                     self._committed = True
+                    from core.state_store import bump_db_write_generation
+
+                    db_path = getattr(self.store, "db_path", None)
+                    if db_path:
+                        bump_db_write_generation(str(db_path))
                 except Exception:
                     self.conn.rollback()
                     self._rolled_back = True

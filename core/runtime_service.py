@@ -1696,6 +1696,4 @@ class StrategyRuntimeService:
             self._orphan_cleanup_executor.shutdown(wait=True, cancel_futures=True)
             self._cashflow_executor.shutdown(wait=True, cancel_futures=True)
             self._readonly_snapshot_executor.shutdown(wait=True, cancel_futures=True)
-            self._cashflow_executor.shutdown(wait=True, cancel_futures=True)
-            self._readonly_snapshot_executor.shutdown(wait=True, cancel_futures=True)
             LOGGER.info("runtime service stopped")

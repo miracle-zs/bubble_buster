@@ -527,6 +527,7 @@ def build_top_gainers(
     kline_error_count = 0
     stage_started = time.perf_counter()
     workers = max(1, min(workers, max(1, progress_total)))
+    newly_fetched_opens: Dict[str, float] = {}
     if workers == 1:
         for item in missing_candidates:
             symbol = str(item['symbol'])
@@ -544,8 +545,8 @@ def build_top_gainers(
                 midnight_open = None
                 kline_error_count += 1
             midnight_open_map[symbol] = midnight_open
-            if state_store is not None and midnight_open is not None:
-                state_store.put_daily_open_price(day_utc, symbol, midnight_open, "REST_KLINE")
+            if midnight_open is not None:
+                newly_fetched_opens[symbol] = midnight_open
             progress_count += 1
             if midnight_open is None:
                 missing_open_count += 1
@@ -577,8 +578,8 @@ def build_top_gainers(
                 try:
                     midnight_open = future.result()
                     midnight_open_map[symbol] = midnight_open
-                    if state_store is not None and midnight_open is not None:
-                        state_store.put_daily_open_price(day_utc, symbol, midnight_open, "REST_KLINE")
+                    if midnight_open is not None:
+                        newly_fetched_opens[symbol] = midnight_open
                     if midnight_open is None:
                         missing_open_count += 1
                 except Exception as exc:  # noqa: BLE001
@@ -596,6 +597,13 @@ def build_top_gainers(
                         progress_pct,
                         missing_open_count,
                     )
+    if state_store is not None and newly_fetched_opens:
+        batch_writer = getattr(state_store, "put_daily_open_prices", None)
+        if len(newly_fetched_opens) > 1 and callable(batch_writer):
+            batch_writer(day_utc, newly_fetched_opens, "REST_KLINE")
+        else:
+            for sym, price in newly_fetched_opens.items():
+                state_store.put_daily_open_price(day_utc, sym, price, "REST_KLINE")
     logging.info(
         "Top10 ranking stage done: kline_midnight elapsed=%.2fs missing_open=%s/%s",
         time.perf_counter() - stage_started,

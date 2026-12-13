@@ -54,7 +54,7 @@ def _rollup_columns(bucket_column: str) -> Tuple[str, ...]:
 
 
 @lru_cache(maxsize=2)
-def _rollup_sql(bucket_seconds: int) -> Tuple[str, str, str, str]:
+def _rollup_sql(bucket_seconds: int) -> Tuple[str, str, str, str, str]:
     table_name, bucket_column, state_table = _rollup_config(bucket_seconds)
     columns = _rollup_columns(bucket_column)
     update_columns = ", ".join(
@@ -66,7 +66,39 @@ def _rollup_sql(bucket_seconds: int) -> Tuple[str, str, str, str]:
         f"ON CONFLICT(account_id, {bucket_column}) DO UPDATE SET "
         f"{update_columns}"
     )
-    return table_name, bucket_column, state_table, upsert_sql
+    t = table_name
+    first_cond = (
+        f"(excluded.first_epoch_us < {t}.first_epoch_us "
+        f"OR (excluded.first_epoch_us = {t}.first_epoch_us AND excluded.first_snapshot_id < {t}.first_snapshot_id))"
+    )
+    last_cond = (
+        f"(excluded.last_epoch_us > {t}.last_epoch_us "
+        f"OR (excluded.last_epoch_us = {t}.last_epoch_us AND excluded.last_snapshot_id > {t}.last_snapshot_id))"
+    )
+    min_cond = (
+        f"(excluded.min_balance_usdt < {t}.min_balance_usdt "
+        f"OR (excluded.min_balance_usdt = {t}.min_balance_usdt AND "
+        f"(excluded.min_epoch_us < {t}.min_epoch_us "
+        f"OR (excluded.min_epoch_us = {t}.min_epoch_us AND excluded.min_snapshot_id < {t}.min_snapshot_id))))"
+    )
+    max_cond = (
+        f"(excluded.max_balance_usdt > {t}.max_balance_usdt "
+        f"OR (excluded.max_balance_usdt = {t}.max_balance_usdt AND "
+        f"(excluded.max_epoch_us < {t}.max_epoch_us "
+        f"OR (excluded.max_epoch_us = {t}.max_epoch_us AND excluded.max_snapshot_id < {t}.max_snapshot_id))))"
+    )
+    merge_parts = []
+    for kind, cond in (("first", first_cond), ("min", min_cond), ("max", max_cond), ("last", last_cond)):
+        for field in _SAMPLE_FIELDS:
+            col = f"{kind}_{field}"
+            merge_parts.append(f"{col} = CASE WHEN {cond} THEN excluded.{col} ELSE {t}.{col} END")
+    merge_upsert_sql = (
+        f"INSERT INTO {table_name} ({', '.join(columns)}) "
+        f"VALUES ({', '.join('?' for _ in columns)}) "
+        f"ON CONFLICT(account_id, {bucket_column}) DO UPDATE SET "
+        f"{', '.join(merge_parts)}"
+    )
+    return table_name, bucket_column, state_table, upsert_sql, merge_upsert_sql
 
 
 def _sample_set(
@@ -74,11 +106,12 @@ def _sample_set(
     captured_at_utc: str,
     balance_usdt: float,
     bucket_seconds: int,
+    epoch_us: Optional[int] = None,
 ) -> Tuple[int, Tuple[Tuple[int, str, float, int], ...]]:
-    epoch_us = _epoch_microseconds(captured_at_utc)
+    resolved_epoch_us = _epoch_microseconds(captured_at_utc) if epoch_us is None else epoch_us
     bucket_width_us = bucket_seconds * 1_000_000
-    bucket_start_epoch = (epoch_us // bucket_width_us) * bucket_seconds
-    sample = (int(snapshot_id), str(captured_at_utc), float(balance_usdt), epoch_us)
+    bucket_start_epoch = (resolved_epoch_us // bucket_width_us) * bucket_seconds
+    sample = (int(snapshot_id), str(captured_at_utc), float(balance_usdt), resolved_epoch_us)
     return bucket_start_epoch, (sample, sample, sample, sample)
 
 
@@ -122,26 +155,15 @@ def _upsert_one_rollup(
     captured_at_utc: str,
     balance_usdt: float,
     bucket_seconds: int,
+    epoch_us: Optional[int] = None,
 ) -> None:
-    table_name, bucket_column, state_table, upsert_sql = _rollup_sql(bucket_seconds)
+    _table_name, _bucket_column, state_table, _upsert_sql, merge_upsert_sql = _rollup_sql(bucket_seconds)
     bucket_start_epoch, incoming = _sample_set(
-        snapshot_id, captured_at_utc, balance_usdt, bucket_seconds
+        snapshot_id, captured_at_utc, balance_usdt, bucket_seconds, epoch_us=epoch_us
     )
     try:
-        current_row = conn.execute(
-            f"SELECT {_ROLLUP_SAMPLE_SELECT} FROM {table_name} "
-            f"WHERE account_id = ? AND {bucket_column} = ?",
-            (account_id, bucket_start_epoch),
-        ).fetchone()
-        current = None
-        if current_row is not None:
-            current = tuple(
-                tuple(current_row[offset + j] for j in range(4))
-                for offset in (0, 4, 8, 12)
-            )
-        samples = merge_rollup_sample(current, incoming[0])
         conn.execute(
-            upsert_sql, _rollup_params(account_id, bucket_start_epoch, samples)
+            merge_upsert_sql, _rollup_params(account_id, bucket_start_epoch, incoming)
         )
     except sqlite3.Error:
         # A derived table is optional; invalidate only its marker so queries
@@ -167,6 +189,7 @@ def upsert_wallet_snapshot_rollups(
     if not account_id:
         return
 
+    epoch_us = _epoch_microseconds(captured_at_utc)
     for bucket_seconds in (HOUR_SECONDS, FOUR_HOUR_SECONDS):
         try:
             _upsert_one_rollup(
@@ -176,6 +199,7 @@ def upsert_wallet_snapshot_rollups(
                 captured_at_utc,
                 balance_usdt,
                 bucket_seconds,
+                epoch_us=epoch_us,
             )
         except sqlite3.Error as exc:
             LOGGER.warning(
@@ -194,7 +218,7 @@ def insert_rollup_aggregates(
     bucket_seconds: int,
 ) -> int:
     """Persist pre-aggregated buckets during a backfill transaction."""
-    table_name, _bucket_column, _state_table, upsert_sql = _rollup_sql(bucket_seconds)
+    table_name, _bucket_column, _state_table, upsert_sql, _merge_sql = _rollup_sql(bucket_seconds)
     params = (
         _rollup_params(account_id, bucket_start_epoch, samples)
         for account_id, bucket_start_epoch, samples in aggregates
@@ -203,10 +227,126 @@ def insert_rollup_aggregates(
     return conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
 
 
+def ensure_wallet_snapshot_rollups_backfilled(db_path: str) -> int:
+    """Backfill hourly and four-hour rollups for any account not yet marked complete.
+
+    Returns the number of accounts backfilled (0 when already complete).
+    """
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    conn.execute("PRAGMA busy_timeout = 30000")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA temp_store = MEMORY")
+    conn.execute("PRAGMA cache_size = -32768")
+    conn.execute("PRAGMA mmap_size = 268435456")
+    try:
+        required_tables = {
+            "wallet_snapshots",
+            "wallet_snapshot_hourly_rollups",
+            "wallet_snapshot_hourly_rollup_state",
+            "wallet_snapshot_four_hour_rollups",
+            "wallet_snapshot_four_hour_rollup_state",
+        }
+        existing_tables = {
+            str(row[0])
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+        if not required_tables.issubset(existing_tables):
+            return 0
+
+        all_accounts = [
+            str(row[0])
+            for row in conn.execute(
+                "SELECT DISTINCT account_id FROM wallet_snapshots WHERE error IS NULL ORDER BY account_id"
+            )
+            if str(row[0] or "").strip()
+        ]
+        if not all_accounts:
+            return 0
+
+        hourly_done = {
+            str(row[0])
+            for row in conn.execute("SELECT account_id FROM wallet_snapshot_hourly_rollup_state")
+        }
+        four_hour_done = {
+            str(row[0])
+            for row in conn.execute("SELECT account_id FROM wallet_snapshot_four_hour_rollup_state")
+        }
+        missing_accounts = [
+            aid for aid in all_accounts if aid not in hourly_done or aid not in four_hour_done
+        ]
+        if not missing_accounts:
+            return 0
+
+        hour_width_us = HOUR_SECONDS * 1_000_000
+        four_hour_width_us = FOUR_HOUR_SECONDS * 1_000_000
+        for account_id in missing_accounts:
+            hourly: dict = {}
+            four_hour: dict = {}
+            for snapshot_id, captured_at_utc, balance_usdt in conn.execute(
+                """
+                SELECT id, captured_at_utc, balance_usdt
+                FROM wallet_snapshots
+                WHERE account_id = ? AND error IS NULL
+                ORDER BY captured_at_utc ASC, id ASC
+                """,
+                (account_id,),
+            ):
+                sid = int(snapshot_id)
+                ts = str(captured_at_utc)
+                bal = float(balance_usdt)
+                epoch_us = _epoch_microseconds(ts)
+                candidate = (sid, ts, bal, epoch_us)
+
+                h_bucket = (epoch_us // hour_width_us) * HOUR_SECONDS
+                hourly[h_bucket] = merge_rollup_sample(hourly.get(h_bucket), candidate)
+
+                fh_bucket = (epoch_us // four_hour_width_us) * FOUR_HOUR_SECONDS
+                four_hour[fh_bucket] = merge_rollup_sample(four_hour.get(fh_bucket), candidate)
+
+            completed_at_utc = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "DELETE FROM wallet_snapshot_hourly_rollups WHERE account_id = ?",
+                    (account_id,),
+                )
+                conn.execute(
+                    "DELETE FROM wallet_snapshot_four_hour_rollups WHERE account_id = ?",
+                    (account_id,),
+                )
+                if hourly:
+                    insert_rollup_aggregates(
+                        conn,
+                        ((account_id, b, s) for b, s in hourly.items()),
+                        HOUR_SECONDS,
+                    )
+                if four_hour:
+                    insert_rollup_aggregates(
+                        conn,
+                        ((account_id, b, s) for b, s in four_hour.items()),
+                        FOUR_HOUR_SECONDS,
+                    )
+                for state_table in (
+                    "wallet_snapshot_hourly_rollup_state",
+                    "wallet_snapshot_four_hour_rollup_state",
+                ):
+                    conn.execute(
+                        f"INSERT OR REPLACE INTO {state_table} (account_id, completed_at_utc) VALUES (?, ?)",
+                        (account_id, completed_at_utc),
+                    )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        return len(missing_accounts)
+    finally:
+        conn.close()
+
+
 def load_rollup_wallet_snapshot_candidates(
     conn: sqlite3.Connection,
     account_id: str,
-    window_start_utc: str,
+    window_start_utc: Optional[str],
     bucket_seconds: int,
 ) -> Optional[List[Tuple[int, str, float]]]:
     """Load interval samples if backfill is complete; otherwise return None.
@@ -215,76 +355,98 @@ def load_rollup_wallet_snapshot_candidates(
     be incomplete in clock time, but its rollup contains every row through the
     query's latest snapshot.
     """
-    table_name, bucket_column, state_table, _upsert_sql = _rollup_sql(bucket_seconds)
-    complete = conn.execute(
+    table_name, bucket_column, state_table, _upsert_sql, _merge_sql = _rollup_sql(bucket_seconds)
+    cursor = conn.cursor()
+    cursor.row_factory = None
+    complete = cursor.execute(
         f"SELECT 1 FROM {state_table} WHERE account_id = ?", (account_id,)
     ).fetchone()
     if complete is None:
         return None
 
-    bucket_width_us = bucket_seconds * 1_000_000
-    start_epoch_us = _epoch_microseconds(window_start_utc)
-    first_bucket_start_epoch = (
-        (start_epoch_us + bucket_width_us - 1) // bucket_width_us
-    ) * bucket_seconds
     candidates: List[Tuple[int, str, float, int]] = []
+    if window_start_utc:
+        bucket_width_us = bucket_seconds * 1_000_000
+        start_epoch_us = _epoch_microseconds(window_start_utc)
+        first_bucket_start_epoch: Optional[int] = (
+            (start_epoch_us + bucket_width_us - 1) // bucket_width_us
+        ) * bucket_seconds
 
-    if start_epoch_us % bucket_width_us:
-        edge_end_utc = datetime.fromtimestamp(
-            first_bucket_start_epoch, timezone.utc
-        ).isoformat()
-        edge_rows = conn.execute(
-            """
-            SELECT id, captured_at_utc, balance_usdt
-            FROM wallet_snapshots
-            WHERE account_id = ? AND error IS NULL
-              AND captured_at_utc >= ? AND captured_at_utc < ?
-            ORDER BY captured_at_utc ASC, id ASC
-            """,
-            (account_id, window_start_utc, edge_end_utc),
-        ).fetchall()
-        candidates.extend(
-            (
-                int(row["id"]),
-                str(row["captured_at_utc"]),
-                float(row["balance_usdt"]),
-                _epoch_microseconds(str(row["captured_at_utc"])),
-            )
-            for row in edge_rows
-        )
-
-    rollup_rows = conn.execute(
-        f"""
-        SELECT {_ROLLUP_SAMPLE_SELECT}
-        FROM {table_name}
-        WHERE account_id = ? AND {bucket_column} >= ?
-        ORDER BY {bucket_column} ASC
-        """,
-        (account_id, first_bucket_start_epoch),
-    ).fetchall()
-    for row in rollup_rows:
-        for offset in (0, 4, 8, 12):
-            candidates.append(
-                (
-                    int(row[offset]),
-                    str(row[offset + 1]),
-                    float(row[offset + 2]),
-                    int(row[offset + 3]),
+        if start_epoch_us % bucket_width_us:
+            edge_end_utc = datetime.fromtimestamp(
+                first_bucket_start_epoch, timezone.utc
+            ).isoformat()
+            edge_rows = cursor.execute(
+                """
+                SELECT id, captured_at_utc, balance_usdt
+                FROM wallet_snapshots
+                WHERE account_id = ? AND error IS NULL
+                  AND captured_at_utc >= ? AND captured_at_utc < ?
+                ORDER BY captured_at_utc ASC, id ASC
+                """,
+                (account_id, window_start_utc, edge_end_utc),
+            ).fetchall()
+            for row_id, captured_at, balance in edge_rows:
+                ts = str(captured_at)
+                candidates.append(
+                    (int(row_id), ts, float(balance), _epoch_microseconds(ts))
                 )
-            )
+    else:
+        first_bucket_start_epoch = None
 
-    unique = {row[0]: row for row in candidates}
-    ordered = sorted(unique.values(), key=lambda row: (row[3], row[0]))
-    return [
-        (snapshot_id, captured_at, balance)
-        for snapshot_id, captured_at, balance, _epoch_us in ordered
-    ]
+    if first_bucket_start_epoch is not None:
+        rollup_rows = cursor.execute(
+            f"""
+            SELECT {_ROLLUP_SAMPLE_SELECT}
+            FROM {table_name}
+            WHERE account_id = ? AND {bucket_column} >= ?
+            ORDER BY {bucket_column} ASC
+            """,
+            (account_id, first_bucket_start_epoch),
+        ).fetchall()
+    else:
+        rollup_rows = cursor.execute(
+            f"""
+            SELECT {_ROLLUP_SAMPLE_SELECT}
+            FROM {table_name}
+            WHERE account_id = ?
+            ORDER BY {bucket_column} ASC
+            """,
+            (account_id,),
+        ).fetchall()
+
+    ordered_out: List[Tuple[int, str, float]] = []
+    seen_ids: set[int] = set()
+    if candidates:
+        candidates.sort(key=lambda row: (row[3], row[0]))
+        for snapshot_id, captured_at, balance, _epoch_us in candidates:
+            if snapshot_id not in seen_ids:
+                seen_ids.add(snapshot_id)
+                ordered_out.append((snapshot_id, captured_at, balance))
+
+    for row in rollup_rows:
+        # Each rollup row holds at most 4 samples within one non-overlapping time bucket.
+        bucket_samples = [(row[0], row[1], row[2], row[3])]
+        if row[4] != row[0]:
+            bucket_samples.append((row[4], row[5], row[6], row[7]))
+        if row[8] != row[0] and row[8] != row[4]:
+            bucket_samples.append((row[8], row[9], row[10], row[11]))
+        if row[12] != row[0] and row[12] != row[4] and row[12] != row[8]:
+            bucket_samples.append((row[12], row[13], row[14], row[15]))
+        if len(bucket_samples) > 1:
+            bucket_samples.sort(key=lambda item: (item[3], item[0]))
+        for snapshot_id, captured_at, balance, _epoch_us in bucket_samples:
+            if snapshot_id not in seen_ids:
+                seen_ids.add(snapshot_id)
+                ordered_out.append((snapshot_id, captured_at, balance))
+
+    return ordered_out
 
 
 def load_hourly_wallet_snapshot_candidates(
     conn: sqlite3.Connection,
     account_id: str,
-    window_start_utc: str,
+    window_start_utc: Optional[str],
 ) -> Optional[List[Tuple[int, str, float]]]:
     """Load hourly rollup samples for a comparison window."""
     return load_rollup_wallet_snapshot_candidates(
@@ -295,7 +457,7 @@ def load_hourly_wallet_snapshot_candidates(
 def load_four_hour_wallet_snapshot_candidates(
     conn: sqlite3.Connection,
     account_id: str,
-    window_start_utc: str,
+    window_start_utc: Optional[str],
 ) -> Optional[List[Tuple[int, str, float]]]:
     """Load four-hour rollup samples for a long comparison window."""
     return load_rollup_wallet_snapshot_candidates(

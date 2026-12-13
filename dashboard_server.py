@@ -14,7 +14,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
-from core.state_store import SQLITE_BUSY_TIMEOUT_MS
+from core.state_store import (
+    SQLITE_BUSY_TIMEOUT_MS,
+    SQLITE_CACHE_SIZE_KIB,
+    SQLITE_MMAP_SIZE_BYTES,
+    get_db_write_generation,
+)
 from core.wallet_snapshot_rollup import (
     load_four_hour_wallet_snapshot_candidates,
     load_hourly_wallet_snapshot_candidates,
@@ -68,6 +73,7 @@ class DashboardDataProvider:
         self._accounts_summary_fast_compute_lock = threading.Lock()
         self._accounts_summary_cache_value: Optional[Dict[str, Any]] = None
         self._accounts_summary_fast_cache_value: Optional[Dict[str, Any]] = None
+        self._accounts_summary_revision: int = 0
         self.account_strategy_notes = {
             str(k).strip(): str(v).strip()
             for k, v in (account_strategy_notes or {}).items()
@@ -100,6 +106,13 @@ class DashboardDataProvider:
         self._snapshot_cache: Dict[tuple, Tuple[float, Dict[str, Any]]] = {}
         self._snapshot_cache_lock = threading.Lock()
         self._snapshot_cache_ttl_sec: float = 3.0
+        self._read_local = threading.local()
+        self._read_conns_lock = threading.Lock()
+        self._read_conns: List[sqlite3.Connection] = []
+        self._schema_table_cache_lock = threading.Lock()
+        self._schema_table_cache: Dict[Tuple[int, int, int, str], bool] = {}
+        self._comparison_cache_lock = threading.Lock()
+        self._comparison_cache: Dict[tuple, Tuple[Any, float, Dict[str, Any]]] = {}
         try:
             self.local_tz = ZoneInfo(timezone_name)
         except Exception:  # noqa: BLE001
@@ -328,7 +341,7 @@ class DashboardDataProvider:
 
     def _local_exchange_risks(self, account_id: str) -> List[Dict[str, Any]]:
         """Read the latest persisted account snapshot in Binance-shaped rows."""
-        with self._connect_ctx() as conn:
+        with self._read_conn_ctx() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM account_position_state
@@ -357,7 +370,7 @@ class DashboardDataProvider:
         ]
 
     def _local_exchange_orders(self, account_id: str) -> List[Dict[str, Any]]:
-        with self._connect_ctx() as conn:
+        with self._read_conn_ctx() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM exchange_order_state
@@ -676,8 +689,142 @@ class DashboardDataProvider:
         conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA temp_store = MEMORY")
+        conn.execute(f"PRAGMA cache_size = {SQLITE_CACHE_SIZE_KIB}")
+        conn.execute(f"PRAGMA mmap_size = {SQLITE_MMAP_SIZE_BYTES}")
         conn.row_factory = sqlite3.Row
         return conn
+
+    def _open_read_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000)
+        conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA temp_store = MEMORY")
+        conn.execute(f"PRAGMA cache_size = {SQLITE_CACHE_SIZE_KIB}")
+        conn.execute(f"PRAGMA mmap_size = {SQLITE_MMAP_SIZE_BYTES}")
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _db_file_identity(self) -> Optional[Tuple[int, int]]:
+        try:
+            st = os.stat(self.db_path)
+            return (st.st_dev, st.st_ino)
+        except OSError:
+            return None
+
+    def close_read_connections(self) -> None:
+        with self._read_conns_lock:
+            conns = list(self._read_conns)
+            self._read_conns.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._read_local = threading.local()
+
+    @contextmanager
+    def _read_conn_ctx(self):
+        """Yield a thread-local pooled read-only SQLite connection.
+
+        Automatically reopens if the underlying database file inode changes
+        (e.g. replacement/restore or test teardown) and never acquires WAL
+        write locks on read paths.
+        """
+        identity = self._db_file_identity()
+        cached_conn: Optional[sqlite3.Connection] = getattr(self._read_local, "conn", None)
+        cached_identity: Optional[Tuple[int, int]] = getattr(self._read_local, "identity", None)
+        if cached_conn is not None and (identity is None or cached_identity != identity):
+            try:
+                cached_conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            with self._read_conns_lock:
+                try:
+                    self._read_conns.remove(cached_conn)
+                except ValueError:
+                    pass
+            cached_conn = None
+            self._read_local.conn = None
+            self._read_local.identity = None
+
+        if cached_conn is None:
+            cached_conn = self._open_read_connection()
+            self._read_local.conn = cached_conn
+            self._read_local.identity = identity
+            with self._read_conns_lock:
+                self._read_conns.append(cached_conn)
+
+        try:
+            yield cached_conn
+        except sqlite3.Error:
+            # Drop potentially broken connection so the next call reopens cleanly.
+            try:
+                cached_conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            with self._read_conns_lock:
+                try:
+                    self._read_conns.remove(cached_conn)
+                except ValueError:
+                    pass
+            self._read_local.conn = None
+            self._read_local.identity = None
+            raise
+
+    def db_version_token(self) -> Tuple[Any, ...]:
+        """Return a fast version token that changes on any DB commit."""
+        identity = self._db_file_identity()
+        if identity is None:
+            return ("missing", 0, 0, 0, 0)
+        local_gen = get_db_write_generation(self.db_path)
+        try:
+            with self._read_conn_ctx() as conn:
+                data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
+        except sqlite3.Error:
+            data_version = -1
+        try:
+            wal_st = os.stat(f"{self.db_path}-wal")
+            wal_sig = (wal_st.st_mtime_ns, wal_st.st_size)
+        except OSError:
+            wal_sig = (0, 0)
+        return (identity[0], identity[1], data_version, local_gen, wal_sig)
+
+    def log_file_token(self) -> Tuple[int, int]:
+        try:
+            st = os.stat(self.log_file)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return (0, 0)
+
+    def _table_exists(self, conn: sqlite3.Connection, table_name: str) -> bool:
+        identity = self._db_file_identity()
+        if identity is None:
+            return (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                    (table_name,),
+                ).fetchone()
+                is not None
+            )
+        schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+        cache_key = (identity[0], identity[1], schema_version, table_name)
+        with self._schema_table_cache_lock:
+            cached = self._schema_table_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        exists = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (table_name,),
+            ).fetchone()
+            is not None
+        )
+        with self._schema_table_cache_lock:
+            if len(self._schema_table_cache) > 128:
+                self._schema_table_cache.clear()
+            self._schema_table_cache[cache_key] = exists
+        return exists
 
     @contextmanager
     def _connect_ctx(self):
@@ -719,8 +866,24 @@ class DashboardDataProvider:
         if not os.path.exists(self.log_file):
             return []
         try:
-            with open(self.log_file, "r", encoding="utf-8") as f:
-                return f.read().splitlines()[-lines:]
+            with open(self.log_file, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                remaining = f.tell()
+                if remaining <= 0:
+                    return []
+                chunks: List[bytes] = []
+                newline_count = 0
+                block_size = 8192
+                while remaining > 0 and newline_count <= lines:
+                    read_size = min(block_size, remaining)
+                    remaining -= read_size
+                    f.seek(remaining)
+                    chunk = f.read(read_size)
+                    chunks.append(chunk)
+                    newline_count += chunk.count(b"\n")
+                chunks.reverse()
+                text = b"".join(chunks).decode("utf-8", errors="replace")
+                return text.splitlines()[-lines:]
         except OSError:
             return []
 
@@ -1009,6 +1172,8 @@ class DashboardDataProvider:
         self,
         account_ids: List[str],
         conn: Optional[sqlite3.Connection] = None,
+        *,
+        preloaded_wait_states: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Dict[str, Dict[str, Any]]]:
         normalized_ids = [str(aid).strip() for aid in account_ids if str(aid).strip()]
         payload = {aid: self._task_status_template() for aid in normalized_ids}
@@ -1031,11 +1196,21 @@ class DashboardDataProvider:
                     tasks[key] = dict(value)
 
         if conn is not None:
-            self._merge_persisted_task_statuses(conn, normalized_ids, payload)
+            self._merge_persisted_task_statuses(
+                conn,
+                normalized_ids,
+                payload,
+                preloaded_wait_states=preloaded_wait_states,
+            )
         elif os.path.exists(self.db_path):
             try:
-                with self._connect_ctx() as ctx_conn:
-                    self._merge_persisted_task_statuses(ctx_conn, normalized_ids, payload)
+                with self._read_conn_ctx() as ctx_conn:
+                    self._merge_persisted_task_statuses(
+                        ctx_conn,
+                        normalized_ids,
+                        payload,
+                        preloaded_wait_states=preloaded_wait_states,
+                    )
             except Exception as exc:  # noqa: BLE001
                 LOGGER.warning("Failed to query task statuses from DB: %s", exc)
         return payload
@@ -1045,8 +1220,14 @@ class DashboardDataProvider:
         conn: sqlite3.Connection,
         account_ids: List[str],
         payload: Dict[str, Dict[str, Dict[str, Any]]],
+        *,
+        preloaded_wait_states: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> None:
-        persisted_entries = self._latest_entry_statuses_from_db(conn, account_ids)
+        persisted_entries = self._latest_entry_statuses_from_db(
+            conn,
+            account_ids,
+            preloaded_wait_states=preloaded_wait_states,
+        )
         for aid, persisted_entry in persisted_entries.items():
             if aid in payload:
                 current_entry = payload[aid].get("entry", {})
@@ -1071,10 +1252,7 @@ class DashboardDataProvider:
         if not account_ids:
             return {}
         try:
-            table_check = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_executions'"
-            ).fetchone()
-            if table_check is None:
+            if not self._table_exists(conn, "task_executions"):
                 return {}
             # Seek the newest row for each displayed task using (account_id, task_name, id DESC).
             task_names = list(self._task_status_template())
@@ -1136,6 +1314,8 @@ class DashboardDataProvider:
         self,
         conn: sqlite3.Connection,
         account_ids: List[str],
+        *,
+        preloaded_wait_states: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Dict[str, Any]]:
         if not account_ids:
             return {}
@@ -1162,7 +1342,11 @@ class DashboardDataProvider:
             """,
             tuple(account_ids),
         )
-        wait_state_by_account = self._entry_wait_states_from_db(conn, account_ids)
+        wait_state_by_account = (
+            preloaded_wait_states
+            if preloaded_wait_states is not None
+            else self._entry_wait_states_from_db(conn, account_ids)
+        )
         return {
             str(row.get("account_id") or "").strip(): self._entry_status_from_run_row(
                 row,
@@ -1177,6 +1361,8 @@ class DashboardDataProvider:
         conn: sqlite3.Connection,
         account_ids: List[str],
         now_local: Optional[datetime] = None,
+        *,
+        preloaded_wait_states: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Dict[str, Any]]:
         if not account_ids:
             return {}
@@ -1219,7 +1405,11 @@ class DashboardDataProvider:
             for position in position_rows:
                 positions_by_run.setdefault(str(position.get("run_id") or ""), []).append(position)
 
-        wait_states = self._entry_wait_states_from_db(conn, account_ids)
+        wait_states = (
+            preloaded_wait_states
+            if preloaded_wait_states is not None
+            else self._entry_wait_states_from_db(conn, account_ids)
+        )
         entry_actions_by_account = self._entry_actions_from_db(conn, run_ids)
         current_cycle_date = self._entry_cycle_date(now_local or datetime.now(self.local_tz))
         progress_by_account: Dict[str, Dict[str, Any]] = {}
@@ -1430,8 +1620,8 @@ class DashboardDataProvider:
             }
         return progress_by_account
 
-    @staticmethod
     def _entry_wait_states_from_db(
+        self,
         conn: sqlite3.Connection,
         account_ids: List[str],
     ) -> Dict[str, Dict[str, Any]]:
@@ -1460,7 +1650,7 @@ class DashboardDataProvider:
                 states[account_id] = parsed
         # Strategy state migrated from locks to entry_plans. A canonical row
         # (including a completed/cleared one) supersedes any historical lock.
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='entry_plans'").fetchone():
+        if self._table_exists(conn, "entry_plans"):
             account_placeholders = ",".join("?" for _ in account_ids)
             plans = conn.execute(
                 f"""SELECT account_id, plan_id, status, plan_payload_json, next_wakeup_utc, updated_at_utc
@@ -1642,7 +1832,7 @@ class DashboardDataProvider:
         source = "BACKEND_LOCK"
         row = None
         try:
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='risk_cycle_target_sets'").fetchone():
+            if self._table_exists(conn, "risk_cycle_target_sets"):
                 row = conn.execute(
                     """SELECT targets_json AS holder, updated_at_utc
                        FROM risk_cycle_target_sets WHERE account_id=? AND cycle_type='LOSS_CUT'
@@ -1805,10 +1995,28 @@ class DashboardDataProvider:
             end = 1 + int((bucket + 1) * interior_count / bucket_count)
             if end <= start:
                 continue
+            chunk = equities[start:end]
+            raw_min = min(chunk)
+            raw_max = max(chunk)
+            rmin = round(raw_min, 8)
+            rmax = round(raw_max, 8)
             # Compare displayed values so ties at 8 decimals keep the earliest point.
-            values = [round(value, 8) for value in equities[start:end]]
-            min_idx = start + values.index(min(values))
-            max_idx = start + values.index(max(values))
+            min_pos = chunk.index(raw_min)
+            if min_pos > 0:
+                min_thresh = rmin + 5.1e-9
+                for i in range(min_pos):
+                    if chunk[i] <= min_thresh and round(chunk[i], 8) == rmin:
+                        min_pos = i
+                        break
+            max_pos = chunk.index(raw_max)
+            if max_pos > 0:
+                max_thresh = rmax - 5.1e-9
+                for i in range(max_pos):
+                    if chunk[i] >= max_thresh and round(chunk[i], 8) == rmax:
+                        max_pos = i
+                        break
+            min_idx = start + min_pos
+            max_idx = start + max_pos
             selected.extend(sorted({start, min_idx, max_idx, end - 1}))
         selected.append(total_points - 1)
         if len(selected) <= target:
@@ -1847,6 +2055,108 @@ class DashboardDataProvider:
             tuple(params),
         ).fetchall()
 
+    def _load_curve_wallet_rows(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        window_hours_value: Optional[float],
+        window_start_utc: Optional[str],
+        points_limit: int,
+        account_id: Optional[str],
+        include_strategy_curve: bool,
+        latest_captured_at_utc: Optional[str],
+    ) -> List[Tuple[int, str, float]]:
+        """Load wallet curve candidates, using pre-aggregated rollups for long windows."""
+        if account_id:
+            duration_hours: Optional[float] = window_hours_value
+            effective_start_utc = window_start_utc
+            if duration_hours is None and latest_captured_at_utc:
+                first_row = conn.execute(
+                    """
+                    SELECT captured_at_utc
+                    FROM wallet_snapshots
+                    WHERE error IS NULL AND account_id = ?
+                    ORDER BY captured_at_utc ASC, id ASC
+                    LIMIT 1
+                    """,
+                    (account_id,),
+                ).fetchone()
+                if first_row is not None and first_row["captured_at_utc"]:
+                    effective_start_utc = str(first_row["captured_at_utc"])
+                    try:
+                        first_dt = datetime.fromisoformat(effective_start_utc)
+                        latest_dt = datetime.fromisoformat(str(latest_captured_at_utc))
+                        if first_dt.tzinfo is None:
+                            first_dt = first_dt.replace(tzinfo=timezone.utc)
+                        if latest_dt.tzinfo is None:
+                            latest_dt = latest_dt.replace(tzinfo=timezone.utc)
+                        duration_hours = max(0.0, (latest_dt - first_dt).total_seconds() / 3600.0)
+                    except ValueError:
+                        duration_hours = None
+
+            if duration_hours is not None and duration_hours > 0:
+                use_four_hour = points_limit <= int(duration_hours)
+                use_hourly = points_limit <= int(duration_hours * 4)
+                if use_four_hour or use_hourly:
+                    can_use_rollup = True
+                    if include_strategy_curve and latest_captured_at_utc:
+                        try:
+                            if window_start_utc:
+                                first_in_window = conn.execute(
+                                    """
+                                    SELECT captured_at_utc
+                                    FROM wallet_snapshots
+                                    WHERE error IS NULL AND account_id = ? AND captured_at_utc >= ?
+                                    ORDER BY captured_at_utc ASC, id ASC
+                                    LIMIT 1
+                                    """,
+                                    (account_id, window_start_utc),
+                                ).fetchone()
+                                first_snapshot_ts = (
+                                    str(first_in_window["captured_at_utc"])
+                                    if first_in_window is not None and first_in_window["captured_at_utc"]
+                                    else effective_start_utc
+                                )
+                            else:
+                                first_snapshot_ts = effective_start_utc
+                            if first_snapshot_ts:
+                                cf_exists = conn.execute(
+                                    """
+                                    SELECT 1 FROM cashflow_events
+                                    WHERE account_id = ? AND asset = 'USDT'
+                                      AND event_time_utc > ? AND event_time_utc <= ?
+                                    LIMIT 1
+                                    """,
+                                    (account_id, first_snapshot_ts, str(latest_captured_at_utc)),
+                                ).fetchone()
+                                if cf_exists is not None:
+                                    can_use_rollup = False
+                        except sqlite3.Error:
+                            can_use_rollup = False
+
+                    if can_use_rollup:
+                        candidates = None
+                        if use_four_hour:
+                            candidates = load_four_hour_wallet_snapshot_candidates(
+                                conn=conn,
+                                account_id=account_id,
+                                window_start_utc=window_start_utc,
+                            )
+                        if candidates is None and use_hourly:
+                            candidates = load_hourly_wallet_snapshot_candidates(
+                                conn=conn,
+                                account_id=account_id,
+                                window_start_utc=window_start_utc,
+                            )
+                        if candidates is not None:
+                            return candidates
+
+        return self._query_wallet_rows(
+            conn=conn,
+            window_start_utc=window_start_utc,
+            account_id=account_id,
+        )
+
     def get_wallet_snapshot_at_or_after(
         self,
         account_id: str,
@@ -1857,7 +2167,7 @@ class DashboardDataProvider:
         if not account_id or not os.path.exists(self.db_path):
             return None
         try:
-            with self._connect_ctx() as conn:
+            with self._read_conn_ctx() as conn:
                 row = conn.execute(
                     """
                     SELECT captured_at_utc, balance_usdt
@@ -1953,6 +2263,7 @@ class DashboardDataProvider:
         max_points: int,
         account_id: Optional[str] = None,
         wallet_as_of_utc: Optional[str] = None,
+        all_time_pnl: Optional[Dict[str, float]] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
 
         curve: List[Dict[str, Any]] = []
@@ -2026,7 +2337,11 @@ class DashboardDataProvider:
             "equity_baseline": round((self._safe_float(curve[0].get("equity")) if curve else 0.0) or 0.0, 8),
             "net_cashflow_usdt": round(net_cashflow_usdt, 8),
         }
-        stats.update(self._load_all_time_account_pnl(conn, account_id=account_id))
+        stats.update(
+            all_time_pnl
+            if all_time_pnl is not None
+            else self._load_all_time_account_pnl(conn, account_id=account_id)
+        )
         return curve, stats
 
     @staticmethod
@@ -2057,45 +2372,46 @@ class DashboardDataProvider:
         now_utc: datetime,
         account_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        # Filter positions before probing fills. Scanning fills in time order
-        # would read every other account's trades to avoid sorting this account.
+        # Aggregate directly in SQL using idx_fills_priced_position without sorting.
         account_filter = "AND r.account_id = ?" if account_id else ""
         params = (account_id,) if account_id else ()
-        rows = conn.execute(
+        agg = conn.execute(
             f"""
-            SELECT f.realized_pnl, f.commission, f.commission_asset
+            SELECT
+                COUNT(*) AS realized_fill_count,
+                COALESCE(SUM(f.realized_pnl), 0.0) AS cumulative_trade_pnl,
+                COALESCE(
+                    SUM(
+                        CASE
+                            WHEN UPPER(COALESCE(f.commission_asset, '')) = 'USDT'
+                            THEN COALESCE(f.commission, 0.0)
+                            ELSE 0.0
+                        END
+                    ),
+                    0.0
+                ) AS trading_fees_usdt,
+                COALESCE(SUM(CASE WHEN f.realized_pnl > 0 THEN 1 ELSE 0 END), 0) AS wins,
+                COALESCE(SUM(CASE WHEN f.realized_pnl < 0 THEN 1 ELSE 0 END), 0) AS losses,
+                COALESCE(SUM(CASE WHEN f.realized_pnl = 0 THEN 1 ELSE 0 END), 0) AS breakeven,
+                COALESCE(SUM(CASE WHEN f.realized_pnl > 0 THEN f.realized_pnl ELSE 0.0 END), 0.0) AS gross_profit,
+                COALESCE(SUM(CASE WHEN f.realized_pnl < 0 THEN ABS(f.realized_pnl) ELSE 0.0 END), 0.0) AS gross_loss_abs
             FROM runs r
             JOIN positions p ON p.run_id = r.run_id
             CROSS JOIN fills f ON f.position_id = p.id
             WHERE f.realized_pnl IS NOT NULL {account_filter}
-            ORDER BY f.event_time_utc ASC, f.id ASC
             """,
             params,
-        )
+        ).fetchone()
 
-        cumulative_trade_pnl = 0.0
-        trading_fees_usdt = 0.0
-        wins = 0
-        losses = 0
-        breakeven = 0
-        gross_profit = 0.0
-        gross_loss_abs = 0.0
+        realized_fill_count = int(agg["realized_fill_count"] or 0) if agg is not None else 0
+        cumulative_trade_pnl = float(agg["cumulative_trade_pnl"] or 0.0) if agg is not None else 0.0
+        trading_fees_usdt = float(agg["trading_fees_usdt"] or 0.0) if agg is not None else 0.0
+        wins = int(agg["wins"] or 0) if agg is not None else 0
+        losses = int(agg["losses"] or 0) if agg is not None else 0
+        breakeven = int(agg["breakeven"] or 0) if agg is not None else 0
+        gross_profit = float(agg["gross_profit"] or 0.0) if agg is not None else 0.0
+        gross_loss_abs = float(agg["gross_loss_abs"] or 0.0) if agg is not None else 0.0
 
-        for realized_pnl, fee, asset in rows:
-            pnl = float(realized_pnl)
-            cumulative_trade_pnl += pnl
-            if str(asset or "").upper() == "USDT":
-                trading_fees_usdt += float(fee or 0.0)
-            if pnl > 0:
-                wins += 1
-                gross_profit += pnl
-            elif pnl < 0:
-                losses += 1
-                gross_loss_abs += abs(pnl)
-            else:
-                breakeven += 1
-
-        realized_fill_count = wins + losses + breakeven
         win_rate_pct = (wins / realized_fill_count * 100.0) if realized_fill_count > 0 else 0.0
         avg_win = (gross_profit / wins) if wins > 0 else 0.0
         avg_loss_abs = (gross_loss_abs / losses) if losses > 0 else 0.0
@@ -2149,6 +2465,7 @@ class DashboardDataProvider:
             where_sql += " AND r.account_id = ?"
             params.append(account_id)
         params.append(max(1, int(limit)))
+        # Short-circuit order_events lookup via COALESCE when p.closed_at_utc is already populated.
         rows = self._query_rows(
             conn,
             f"""
@@ -2156,20 +2473,23 @@ class DashboardDataProvider:
                 p.id, p.symbol, p.side, p.qty, p.entry_price,
                 p.status, p.close_reason, p.close_order_id,
                 p.closed_at_utc, p.updated_at_utc,
-                oe.event_time_utc AS close_event_time_utc
+                COALESCE(
+                    p.closed_at_utc,
+                    (
+                        SELECT oe2.event_time_utc
+                        FROM order_events oe2
+                        WHERE oe2.position_id = p.id
+                          AND (
+                            (p.close_order_id IS NOT NULL AND oe2.order_id = p.close_order_id)
+                            OR (p.close_order_id IS NULL AND oe2.side = 'BUY' AND oe2.status = 'FILLED')
+                          )
+                        ORDER BY oe2.id DESC
+                        LIMIT 1
+                    ),
+                    p.updated_at_utc
+                ) AS resolved_closed_at_utc
             FROM positions p
             LEFT JOIN runs r ON r.run_id = p.run_id
-            LEFT JOIN order_events oe ON oe.id = (
-                SELECT oe2.id
-                FROM order_events oe2
-                WHERE oe2.position_id = p.id
-                  AND (
-                    (p.close_order_id IS NOT NULL AND oe2.order_id = p.close_order_id)
-                    OR (p.close_order_id IS NULL AND oe2.side = 'BUY' AND oe2.status = 'FILLED')
-                  )
-                ORDER BY oe2.id DESC
-                LIMIT 1
-            )
             {where_sql}
               AND NOT EXISTS (
                   SELECT 1
@@ -2177,7 +2497,7 @@ class DashboardDataProvider:
                   WHERE f.position_id = p.id
                     AND f.realized_pnl IS NOT NULL
               )
-            ORDER BY COALESCE(p.closed_at_utc, oe.event_time_utc, p.updated_at_utc) DESC, p.id DESC
+            ORDER BY resolved_closed_at_utc DESC, p.id DESC
             LIMIT ?
             """,
             tuple(params),
@@ -2195,7 +2515,7 @@ class DashboardDataProvider:
                     "close_reason": row.get("close_reason"),
                     "close_order_id": row.get("close_order_id"),
                     "detected_reason": "MISSING_EXCHANGE_REALIZED_PNL",
-                    "closed_at_utc": row.get("closed_at_utc") or row.get("close_event_time_utc") or row.get("updated_at_utc"),
+                    "closed_at_utc": row.get("resolved_closed_at_utc"),
                 }
             )
         return items
@@ -2210,6 +2530,7 @@ class DashboardDataProvider:
         account_id: Optional[str] = None,
         include_trade_stats: bool = True,
         wallet_as_of_utc: Optional[str] = None,
+        all_time_pnl: Optional[Dict[str, float]] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         cashflow_rows: List[Dict[str, Any]] = []
         params: List[Any] = []
@@ -2321,7 +2642,11 @@ class DashboardDataProvider:
             "trading_fees_usdt": trade_stats["trading_fees_usdt"],
             "net_trade_pnl": trade_stats["net_trade_pnl"],
         }
-        stats.update(self._load_all_time_account_pnl(conn, account_id=account_id))
+        stats.update(
+            all_time_pnl
+            if all_time_pnl is not None
+            else self._load_all_time_account_pnl(conn, account_id=account_id)
+        )
         return curve, stats
 
     def snapshot(
@@ -2494,7 +2819,7 @@ class DashboardDataProvider:
             return data
 
         try:
-            with self._connect_ctx() as conn:
+            with self._read_conn_ctx() as conn:
                 latest_wallet_row = self._get_latest_wallet_snapshot(conn, account_id=scoped_account)
                 if latest_wallet_row is not None:
                     data["wallet"] = {
@@ -2648,24 +2973,43 @@ class DashboardDataProvider:
                         (scoped_account,) if scoped_account else (),
                     )
                     if has_runs:
-                        data["events"] = self._query_rows(
-                            conn,
-                            """
-                            SELECT
-                                oe.id, oe.position_id, oe.symbol, oe.order_id, oe.client_order_id,
-                                oe.type, oe.side, oe.price, oe.qty, oe.status,
-                                oe.event_time_utc,
-                                p.status AS position_status,
-                                p.close_reason AS position_close_reason
-                            FROM order_events oe
-                            LEFT JOIN positions p ON p.id = oe.position_id
-                            LEFT JOIN runs r ON r.run_id = p.run_id
-                            WHERE (? IS NULL OR r.account_id = ?)
-                            ORDER BY oe.id DESC
-                            LIMIT 120
-                            """,
-                            (scoped_account, scoped_account),
-                        )
+                        if scoped_account:
+                            data["events"] = self._query_rows(
+                                conn,
+                                """
+                                SELECT
+                                    oe.id, oe.position_id, oe.symbol, oe.order_id, oe.client_order_id,
+                                    oe.type, oe.side, oe.price, oe.qty, oe.status,
+                                    oe.event_time_utc,
+                                    p.status AS position_status,
+                                    p.close_reason AS position_close_reason
+                                FROM order_events oe
+                                INNER JOIN positions p ON p.id = oe.position_id
+                                INNER JOIN runs r ON r.run_id = p.run_id
+                                WHERE oe.account_id = ? AND r.account_id = ?
+                                ORDER BY oe.id DESC
+                                LIMIT 120
+                                """,
+                                (scoped_account, scoped_account),
+                            )
+                        else:
+                            data["events"] = self._query_rows(
+                                conn,
+                                """
+                                SELECT
+                                    oe.id, oe.position_id, oe.symbol, oe.order_id, oe.client_order_id,
+                                    oe.type, oe.side, oe.price, oe.qty, oe.status,
+                                    oe.event_time_utc,
+                                    p.status AS position_status,
+                                    p.close_reason AS position_close_reason
+                                FROM order_events oe
+                                LEFT JOIN positions p ON p.id = oe.position_id
+                                LEFT JOIN runs r ON r.run_id = p.run_id
+                                ORDER BY oe.id DESC
+                                LIMIT 120
+                                """,
+                                (),
+                            )
                         data["unpriced_closed_details"] = self._list_unpriced_closed_positions(
                             conn,
                             limit=120,
@@ -2679,11 +3023,16 @@ class DashboardDataProvider:
                     )
 
                 if include_curves and (include_strategy_curve or include_balance_curve):
-                    wallet_rows = self._query_wallet_rows(
+                    wallet_rows = self._load_curve_wallet_rows(
                         conn=conn,
+                        window_hours_value=window_hours_value,
                         window_start_utc=window_start_utc,
+                        points_limit=points_limit,
                         account_id=scoped_account,
+                        include_strategy_curve=include_strategy_curve,
+                        latest_captured_at_utc=data["wallet"].get("as_of_utc"),
                     )
+                    all_time_pnl = self._load_all_time_account_pnl(conn, account_id=scoped_account)
                     strategy_stats: Optional[Dict[str, Any]] = None
                     balance_stats: Optional[Dict[str, Any]] = None
                     if include_strategy_curve:
@@ -2696,6 +3045,7 @@ class DashboardDataProvider:
                             include_trade_stats=include_trade_stats,
                             wallet_rows=wallet_rows,
                             wallet_as_of_utc=data["wallet"].get("as_of_utc"),
+                            all_time_pnl=all_time_pnl,
                         )
                         data["strategy_equity_curve"] = strategy_curve[-points_limit:]
                         data["drawdown_stats_strategy"] = strategy_stats
@@ -2709,6 +3059,7 @@ class DashboardDataProvider:
                             account_id=scoped_account,
                             wallet_rows=wallet_rows,
                             wallet_as_of_utc=data["wallet"].get("as_of_utc"),
+                            all_time_pnl=all_time_pnl,
                         )
                         data["balance_curve"] = balance_curve[-points_limit:]
                         data["drawdown_stats_balance"] = balance_stats
@@ -2787,6 +3138,35 @@ class DashboardDataProvider:
             self._snapshot_cache[cache_key] = (now, data)
         return copy.deepcopy(data)
 
+    def cached_accounts_equity_comparison(
+        self,
+        window_hours: Optional[float] = 168.0,
+        curve_points: int = 600,
+        include_events: bool = True,
+    ) -> Dict[str, Any]:
+        """Return equity comparison cached by DB version + short TTL."""
+        version = self.db_version_token()
+        log_token = self.log_file_token() if include_events else (0, 0)
+        cache_key = (window_hours, int(curve_points), bool(include_events))
+        full_ver = (version, log_token)
+        now = _time_mod.monotonic()
+        with self._comparison_cache_lock:
+            entry = self._comparison_cache.get(cache_key)
+            if entry is not None:
+                cached_ver, ts, data = entry
+                if cached_ver == full_ver and (now - ts) < 15.0:
+                    return copy.deepcopy(data)
+        data = self.accounts_equity_comparison(
+            window_hours=window_hours,
+            curve_points=curve_points,
+            include_events=include_events,
+        )
+        with self._comparison_cache_lock:
+            if len(self._comparison_cache) > 32:
+                self._comparison_cache.clear()
+            self._comparison_cache[cache_key] = (full_ver, now, data)
+        return copy.deepcopy(data)
+
     def accounts_equity_comparison(
         self,
         window_hours: Optional[float] = 168.0,
@@ -2813,10 +3193,7 @@ class DashboardDataProvider:
         window_duration_hours = (now_utc - effective_start_utc).total_seconds() / 3600.0
         hourly_point_capacity = int(window_duration_hours * 4)
         four_hour_point_capacity = int(window_duration_hours)
-        use_four_hour_rollup = (
-            parsed_window_hours is None
-            and points_limit <= four_hour_point_capacity
-        )
+        use_four_hour_rollup = points_limit <= four_hour_point_capacity
         use_hourly_rollup = points_limit <= hourly_point_capacity
 
         payload: Dict[str, Any] = {
@@ -2833,7 +3210,7 @@ class DashboardDataProvider:
             return payload
 
         try:
-            with self._connect_ctx() as conn:
+            with self._read_conn_ctx() as conn:
                 if self.equity_comparison_account_ids is not None:
                     configured_ids = self.equity_comparison_account_ids
                     if self.overview_account_ids is not None:
@@ -3183,7 +3560,7 @@ class DashboardDataProvider:
             return payload
 
         try:
-            with self._connect_ctx() as conn:
+            with self._read_conn_ctx() as conn:
                 if self.overview_account_ids is not None:
                     rows = self._configured_accounts_summary_rows(conn, sorted(self.overview_account_ids))
                 else:
@@ -3295,13 +3672,17 @@ class DashboardDataProvider:
                 task_statuses = {}
                 entry_progresses = {}
                 if include_details:
+                    account_keys = list(by_account.keys())
+                    preloaded_wait_states = self._entry_wait_states_from_db(conn, account_keys)
                     task_statuses = self._latest_task_statuses_for_accounts(
-                        list(by_account.keys()),
+                        account_keys,
                         conn=conn,
+                        preloaded_wait_states=preloaded_wait_states,
                     )
                     entry_progresses = self._entry_progresses_from_db(
                         conn,
-                        list(by_account.keys()),
+                        account_keys,
+                        preloaded_wait_states=preloaded_wait_states,
                     )
                 for aid, row in by_account.items():
                     if include_details:
@@ -3339,6 +3720,7 @@ class DashboardDataProvider:
             with self._accounts_summary_cache_lock:
                 self._accounts_summary_cache_value = full_payload
                 self._accounts_summary_fast_cache_value = fast_payload
+                self._accounts_summary_revision += 1
             return copy.deepcopy(full_payload)
         finally:
             self._accounts_summary_refresh_lock.release()
@@ -3365,6 +3747,7 @@ class DashboardDataProvider:
             with self._accounts_summary_cache_lock:
                 if self._accounts_summary_fast_cache_value is None:
                     self._accounts_summary_fast_cache_value = fast_payload
+                    self._accounts_summary_revision += 1
                 cached = self._accounts_summary_fast_cache_value
             return copy.deepcopy(cached or fast_payload)
 

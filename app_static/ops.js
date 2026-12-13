@@ -761,6 +761,22 @@
     return pairs;
   }
 
+  var _etagCache = Object.create(null);
+  var _etagCacheOrder = [];
+  var _ETAG_CACHE_MAX = 64;
+
+  function _storeEtagEntry(url, etag, data) {
+    if (!url || !etag) return;
+    if (!(_etagCache[url])) {
+      _etagCacheOrder.push(url);
+      if (_etagCacheOrder.length > _ETAG_CACHE_MAX) {
+        var evicted = _etagCacheOrder.shift();
+        if (evicted) delete _etagCache[evicted];
+      }
+    }
+    _etagCache[url] = { etag: etag, data: data };
+  }
+
   function fetchJsonWithTimeout(url, options) {
     var opts = options || {};
     var timeoutMs = Number(opts.timeoutMs) || 15000;
@@ -768,6 +784,11 @@
     var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     var timedOut = false;
     var timer = null;
+    var cached = _etagCache[url] || null;
+    var headers = { Accept: "application/json" };
+    if (cached && cached.etag) {
+      headers["If-None-Match"] = cached.etag;
+    }
 
     if (controller && externalSignal) {
       if (externalSignal.aborted) {
@@ -790,11 +811,20 @@
       method: "GET",
       cache: "no-store",
       signal: controller ? controller.signal : externalSignal || undefined,
-      headers: { Accept: "application/json" }
+      headers: headers
     })
       .then(function (res) {
+        if (res.status === 304 && cached) {
+          return cached.data;
+        }
         if (!res.ok) throw new Error("HTTP " + res.status);
-        return res.json();
+        var etag = res.headers && typeof res.headers.get === "function" ? res.headers.get("etag") : null;
+        return res.json().then(function (data) {
+          if (etag && !(data && typeof data === "object" && data.db_error)) {
+            _storeEtagEntry(url, etag, data);
+          }
+          return data;
+        });
       })
       .then(function (data) {
         if (timer) clearTimeout(timer);

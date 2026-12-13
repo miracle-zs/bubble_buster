@@ -1,6 +1,9 @@
 import configparser
 from contextlib import asynccontextmanager
 import glob
+import gzip
+import hashlib
+import json
 import logging
 import os
 import shutil
@@ -11,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Callable, Literal, Optional, Tuple
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.gzip import GZipMiddleware
@@ -21,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from core.runtime_components import build_proxies, create_components, resolve_path
 from core.runtime_service import StrategyRuntimeService
 from core.state_store import StateStore
+from core.wallet_snapshot_rollup import ensure_wallet_snapshot_rollups_backfilled
 from dashboard_server import (
     DashboardDataProvider,
     _strip_curve_payload,
@@ -598,11 +602,165 @@ def _shutdown_trade_stats_background_refresh(app: FastAPI) -> None:
     app.state.trade_stats_refresher = None
 
 
+@dataclass(frozen=True)
+class _EncodedHttpEntry:
+    version_token: Tuple[Any, ...]
+    cached_at_mono: float
+    status_code: int
+    media_type: str
+    raw_bytes: bytes
+    gzip_bytes: Optional[bytes]
+    etag: str
+
+
+class _EncodedResponseCache:
+    """In-memory pre-serialized & pre-gzipped HTTP response cache with ETag support."""
+
+    def __init__(self, max_entries: int = 128, gzip_min_bytes: int = 1024):
+        self._max_entries = max(16, int(max_entries))
+        self._gzip_min_bytes = max(256, int(gzip_min_bytes))
+        self._lock = threading.Lock()
+        self._entries: dict[Tuple[Any, ...], _EncodedHttpEntry] = {}
+        self._key_locks: dict[Tuple[Any, ...], threading.Lock] = {}
+
+    def _get_key_lock(self, key: Tuple[Any, ...]) -> threading.Lock:
+        with self._lock:
+            lock = self._key_locks.get(key)
+            if lock is None:
+                if len(self._key_locks) > self._max_entries * 2:
+                    self._key_locks.clear()
+                lock = threading.Lock()
+                self._key_locks[key] = lock
+            return lock
+
+    def get_or_build(
+        self,
+        key: Tuple[Any, ...],
+        version_token: Tuple[Any, ...],
+        ttl_sec: float,
+        builder: Callable[[], Tuple[int, str, bytes]],
+    ) -> _EncodedHttpEntry:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._entries.get(key)
+            if (
+                entry is not None
+                and entry.version_token == version_token
+                and (ttl_sec <= 0.0 or (now - entry.cached_at_mono) < ttl_sec)
+            ):
+                return entry
+
+        key_lock = self._get_key_lock(key)
+        with key_lock:
+            now = time.monotonic()
+            with self._lock:
+                entry = self._entries.get(key)
+                if (
+                    entry is not None
+                    and entry.version_token == version_token
+                    and (ttl_sec <= 0.0 or (now - entry.cached_at_mono) < ttl_sec)
+                ):
+                    return entry
+
+            status_code, media_type, raw_bytes = builder()
+            gzip_bytes = (
+                gzip.compress(raw_bytes, compresslevel=5)
+                if len(raw_bytes) >= self._gzip_min_bytes
+                else None
+            )
+            etag = f'W/"{hashlib.blake2b(raw_bytes, digest_size=12).hexdigest()}"'
+            new_entry = _EncodedHttpEntry(
+                version_token=version_token,
+                cached_at_mono=time.monotonic(),
+                status_code=status_code,
+                media_type=media_type,
+                raw_bytes=raw_bytes,
+                gzip_bytes=gzip_bytes,
+                etag=etag,
+            )
+            with self._lock:
+                if len(self._entries) >= self._max_entries:
+                    # Evict oldest entry
+                    oldest_key = min(self._entries, key=lambda k: self._entries[k].cached_at_mono)
+                    self._entries.pop(oldest_key, None)
+                self._entries[key] = new_entry
+            return new_entry
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+def _encode_json_bytes(payload: Any) -> bytes:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _etag_matches(request: Request, etag: str) -> bool:
+    raw = request.headers.get("if-none-match")
+    if not raw:
+        return False
+    for candidate in raw.split(","):
+        token = candidate.strip()
+        if token == "*" or token == etag:
+            return True
+    return False
+
+
+def _build_http_response(request: Request, entry: _EncodedHttpEntry) -> Response:
+    if entry.status_code == 200 and _etag_matches(request, entry.etag):
+        return Response(
+            status_code=304,
+            headers={"ETag": entry.etag, "Vary": "Accept-Encoding"},
+        )
+    accept_encoding = (request.headers.get("accept-encoding") or "").lower()
+    if entry.gzip_bytes is not None and "gzip" in accept_encoding:
+        return Response(
+            content=entry.gzip_bytes,
+            status_code=entry.status_code,
+            media_type=entry.media_type,
+            headers={
+                "Content-Encoding": "gzip",
+                "Vary": "Accept-Encoding",
+                "ETag": entry.etag,
+            },
+        )
+    return Response(
+        content=entry.raw_bytes,
+        status_code=entry.status_code,
+        media_type=entry.media_type,
+        headers={"ETag": entry.etag},
+    )
+
+
+def _start_rollup_background_backfill(db_path: str) -> None:
+    def _worker() -> None:
+        try:
+            count = ensure_wallet_snapshot_rollups_backfilled(db_path)
+            if count > 0:
+                logging.getLogger(__name__).info(
+                    "Background wallet snapshot rollup backfill completed for %s account(s)",
+                    count,
+                )
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger(__name__).warning(
+                "Background wallet snapshot rollup backfill skipped: %s",
+                exc,
+            )
+
+    threading.Thread(
+        target=_worker,
+        name="bubble-buster-rollup-backfill",
+        daemon=True,
+    ).start()
+
+
 def create_app(config_path: Optional[str] = None) -> FastAPI:
     logger = logging.getLogger(__name__)
     static_root = (Path(__file__).resolve().parent / "app_static").resolve()
     templates_root = (Path(__file__).resolve().parent / "templates").resolve()
     static_root.mkdir(parents=True, exist_ok=True)
+    response_cache = _EncodedResponseCache(max_entries=160)
+    html_cache = _EncodedResponseCache(max_entries=32)
 
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI):
@@ -610,6 +768,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
         app_instance.state.config_path = path
         app_instance.state.ctx = create_dashboard_context(path)
         _ensure_strategy_log_handler(app_instance.state.ctx.log_file)
+        _start_rollup_background_backfill(app_instance.state.ctx.db_path)
         try:
             # Warm the full snapshot once before accepting requests. Later
             # refreshes run in the background and use the incremental log cache.
@@ -628,6 +787,12 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             _shutdown_summary_background_refresh(app_instance)
             _shutdown_trade_stats_background_refresh(app_instance)
             _shutdown_background_service(app_instance)
+            response_cache.clear()
+            html_cache.clear()
+            try:
+                app_instance.state.ctx.provider.close_read_connections()
+            except Exception:  # noqa: BLE001
+                pass
 
     app = FastAPI(title="Bubble Buster Dashboard", version="1.1.0", lifespan=lifespan)
     app.add_middleware(GZipMiddleware, minimum_size=1024)
@@ -710,18 +875,28 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
     @app.get("/", response_class=HTMLResponse)
     def overview_page(request: Request):
         ctx: DashboardRuntimeContext = request.app.state.ctx
-        return HTMLResponse(
-            render_accounts_overview_html(
-                ctx.refresh_sec,
-                entry_hour=ctx.entry_hour,
-                entry_minute=ctx.entry_minute,
-                portfolio_loss_cut_enabled=ctx.portfolio_loss_cut_enabled,
-                portfolio_loss_cut_pct=ctx.portfolio_loss_cut_pct,
-                portfolio_loss_cut_hour=ctx.portfolio_loss_cut_hour,
-                portfolio_loss_cut_minute=ctx.portfolio_loss_cut_minute,
-                nav_accounts=_build_nav_accounts(ctx),
-            )
+        nav_accounts = _build_nav_accounts(ctx)
+        version_token = (ctx.refresh_sec, ctx.entry_hour, ctx.entry_minute, ctx.portfolio_loss_cut_enabled, ctx.portfolio_loss_cut_pct)
+        entry = html_cache.get_or_build(
+            ("html", "overview"),
+            version_token=version_token,
+            ttl_sec=5.0,
+            builder=lambda: (
+                200,
+                "text/html; charset=utf-8",
+                render_accounts_overview_html(
+                    ctx.refresh_sec,
+                    entry_hour=ctx.entry_hour,
+                    entry_minute=ctx.entry_minute,
+                    portfolio_loss_cut_enabled=ctx.portfolio_loss_cut_enabled,
+                    portfolio_loss_cut_pct=ctx.portfolio_loss_cut_pct,
+                    portfolio_loss_cut_hour=ctx.portfolio_loss_cut_hour,
+                    portfolio_loss_cut_minute=ctx.portfolio_loss_cut_minute,
+                    nav_accounts=nav_accounts,
+                ).encode("utf-8"),
+            ),
         )
+        return _build_http_response(request, entry)
 
     @app.get("/accounts/comparison/", response_class=HTMLResponse)
     def accounts_comparison_page(request: Request):
@@ -729,13 +904,22 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
         if not comparison_page.exists():
             raise HTTPException(status_code=404, detail="accounts comparison page not found")
         ctx: DashboardRuntimeContext = request.app.state.ctx
-        return HTMLResponse(
-            render_accounts_comparison_html(
-                static_dir=static_root,
-                nav_accounts=_build_nav_accounts(ctx),
-                templates_dir=templates_root,
-            )
+        nav_accounts = _build_nav_accounts(ctx)
+        entry = html_cache.get_or_build(
+            ("html", "comparison"),
+            version_token=(len(nav_accounts),),
+            ttl_sec=5.0,
+            builder=lambda: (
+                200,
+                "text/html; charset=utf-8",
+                render_accounts_comparison_html(
+                    static_dir=static_root,
+                    nav_accounts=nav_accounts,
+                    templates_dir=templates_root,
+                ).encode("utf-8"),
+            ),
         )
+        return _build_http_response(request, entry)
 
     @app.get("/account/{account_id}/", response_class=HTMLResponse)
     def account_detail_page(
@@ -744,30 +928,70 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
     ):
         ctx: DashboardRuntimeContext = request.app.state.ctx
         _require_known_account(ctx, account_id)
-        return HTMLResponse(
-            render_account_dashboard_html(
-                ctx.refresh_sec,
-                account_id=account_id,
-                echarts_src=ctx.echarts_src,
-                account_mode=ctx.provider.account_modes.get(account_id, "full"),
-                strategy_note=ctx.provider.account_strategy_notes.get(account_id, ""),
-                portfolio_loss_cut_enabled=ctx.portfolio_loss_cut_enabled,
-                portfolio_loss_cut_pct=ctx.portfolio_loss_cut_pct,
-                portfolio_loss_cut_hour=ctx.portfolio_loss_cut_hour,
-                portfolio_loss_cut_minute=ctx.portfolio_loss_cut_minute,
-                nav_accounts=_build_nav_accounts(ctx),
-            )
+        nav_accounts = _build_nav_accounts(ctx)
+        entry = html_cache.get_or_build(
+            ("html", "account", account_id),
+            version_token=(ctx.refresh_sec, ctx.echarts_src, ctx.provider.account_modes.get(account_id, "full")),
+            ttl_sec=5.0,
+            builder=lambda: (
+                200,
+                "text/html; charset=utf-8",
+                render_account_dashboard_html(
+                    ctx.refresh_sec,
+                    account_id=account_id,
+                    echarts_src=ctx.echarts_src,
+                    account_mode=ctx.provider.account_modes.get(account_id, "full"),
+                    strategy_note=ctx.provider.account_strategy_notes.get(account_id, ""),
+                    portfolio_loss_cut_enabled=ctx.portfolio_loss_cut_enabled,
+                    portfolio_loss_cut_pct=ctx.portfolio_loss_cut_pct,
+                    portfolio_loss_cut_hour=ctx.portfolio_loss_cut_hour,
+                    portfolio_loss_cut_minute=ctx.portfolio_loss_cut_minute,
+                    nav_accounts=nav_accounts,
+                ).encode("utf-8"),
+            ),
         )
+        return _build_http_response(request, entry)
 
     def _json_or_db_error(payload: dict) -> JSONResponse:
         if payload.get("db_error"):
             return JSONResponse(status_code=503, content=payload)
         return JSONResponse(payload)
 
+    def _service_info_tuple(request: Request) -> Tuple[bool, bool, Any]:
+        service_state = getattr(request.app.state, "service_state", {}) or {}
+        thread = service_state.get("thread")
+        return (
+            bool(service_state.get("enabled", False)),
+            bool(service_state.get("running", False)) and bool(thread and thread.is_alive()),
+            service_state.get("error"),
+        )
+
+    def _service_info_dict(info: Tuple[bool, bool, Any]) -> dict:
+        return {"enabled": info[0], "running": info[1], "error": info[2]}
+
+    def _encoded_json_builder(payload_fn: Callable[[], dict]) -> Callable[[], Tuple[int, str, bytes]]:
+        def _build() -> Tuple[int, str, bytes]:
+            payload = payload_fn()
+            status = 503 if isinstance(payload, dict) and payload.get("db_error") else 200
+            return status, "application/json", _encode_json_bytes(payload)
+
+        return _build
+
     @app.get("/api/accounts/summary/fast")
     def accounts_summary_fast(request: Request):
         ctx: DashboardRuntimeContext = request.app.state.ctx
         try:
+            if "cached_accounts_summary_fast" in ctx.provider.__dict__:
+                return _json_or_db_error(ctx.provider.cached_accounts_summary_fast())
+            rev = ctx.provider._accounts_summary_revision
+            if rev > 0:
+                entry = response_cache.get_or_build(
+                    ("summary_fast",),
+                    version_token=(rev,),
+                    ttl_sec=0.0,
+                    builder=_encoded_json_builder(ctx.provider.cached_accounts_summary_fast),
+                )
+                return _build_http_response(request, entry)
             return _json_or_db_error(ctx.provider.cached_accounts_summary_fast())
         except Exception as exc:  # noqa: BLE001
             logger.exception("fast accounts summary failed")
@@ -777,6 +1001,17 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
     def accounts_summary_details(request: Request):
         ctx: DashboardRuntimeContext = request.app.state.ctx
         try:
+            if "cached_accounts_summary_details" in ctx.provider.__dict__:
+                return _json_or_db_error(ctx.provider.cached_accounts_summary_details())
+            rev = ctx.provider._accounts_summary_revision
+            if rev > 0:
+                entry = response_cache.get_or_build(
+                    ("summary_details",),
+                    version_token=(rev,),
+                    ttl_sec=0.0,
+                    builder=_encoded_json_builder(ctx.provider.cached_accounts_summary_details),
+                )
+                return _build_http_response(request, entry)
             return _json_or_db_error(ctx.provider.cached_accounts_summary_details())
         except Exception as exc:  # noqa: BLE001
             logger.exception("account summary details failed")
@@ -786,6 +1021,17 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
     def accounts_summary(request: Request):
         ctx: DashboardRuntimeContext = request.app.state.ctx
         try:
+            if "cached_accounts_summary" in ctx.provider.__dict__:
+                return _json_or_db_error(ctx.provider.cached_accounts_summary())
+            rev = ctx.provider._accounts_summary_revision
+            if rev > 0:
+                entry = response_cache.get_or_build(
+                    ("summary_full",),
+                    version_token=(rev,),
+                    ttl_sec=0.0,
+                    builder=_encoded_json_builder(ctx.provider.cached_accounts_summary),
+                )
+                return _build_http_response(request, entry)
             return _json_or_db_error(ctx.provider.cached_accounts_summary())
         except Exception as exc:  # noqa: BLE001
             logger.exception("accounts summary failed")
@@ -801,13 +1047,21 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
     ):
         ctx: DashboardRuntimeContext = request.app.state.ctx
         try:
-            return _json_or_db_error(
-                ctx.provider.accounts_equity_comparison(
-                    window_hours=None if all_time else window_hours,
-                    curve_points=curve_points,
-                    include_events=include_events,
-                )
+            effective_window = None if all_time else window_hours
+            db_ver = ctx.provider.db_version_token()
+            entry = response_cache.get_or_build(
+                ("equity_comparison", effective_window, curve_points, include_events),
+                version_token=(db_ver,),
+                ttl_sec=15.0,
+                builder=_encoded_json_builder(
+                    lambda: ctx.provider.accounts_equity_comparison(
+                        window_hours=effective_window,
+                        curve_points=curve_points,
+                        include_events=include_events,
+                    )
+                ),
             )
+            return _build_http_response(request, entry)
         except Exception as exc:  # noqa: BLE001
             logger.exception("accounts equity comparison failed")
             raise HTTPException(status_code=500, detail="accounts equity comparison failed") from exc
@@ -823,21 +1077,27 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
         ctx: DashboardRuntimeContext = request.app.state.ctx
         _require_known_account(ctx, account_id)
         try:
-            payload = ctx.provider.cached_snapshot(
-                log_lines=log_lines,
-                window_hours=window_hours,
-                curve_points=curve_points,
-                account_id=account_id,
+            svc_info = _service_info_tuple(request)
+            db_ver = ctx.provider.db_version_token()
+
+            def _build() -> dict:
+                payload = ctx.provider.snapshot(
+                    log_lines=log_lines,
+                    window_hours=window_hours,
+                    curve_points=curve_points,
+                    account_id=account_id,
+                )
+                payload["account_id"] = account_id
+                payload["service"] = _service_info_dict(svc_info)
+                return payload
+
+            entry = response_cache.get_or_build(
+                ("account_snapshot", account_id, log_lines, window_hours, curve_points),
+                version_token=(db_ver, svc_info),
+                ttl_sec=3.0,
+                builder=_encoded_json_builder(_build),
             )
-            payload["account_id"] = account_id
-            service_state = getattr(request.app.state, "service_state", {}) or {}
-            thread = service_state.get("thread")
-            payload["service"] = {
-                "enabled": bool(service_state.get("enabled", False)),
-                "running": bool(service_state.get("running", False)) and bool(thread and thread.is_alive()),
-                "error": service_state.get("error"),
-            }
-            return _json_or_db_error(payload)
+            return _build_http_response(request, entry)
         except Exception as exc:  # noqa: BLE001
             logger.exception("account snapshot failed for %s", account_id)
             raise HTTPException(status_code=500, detail="account snapshot failed") from exc
@@ -852,27 +1112,33 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
         ctx: DashboardRuntimeContext = request.app.state.ctx
         _require_known_account(ctx, account_id)
         try:
-            payload = ctx.provider.cached_snapshot(
-                log_lines=0,
-                window_hours=window_hours,
-                curve_points=curve_points,
-                account_id=account_id,
-                include_details=False,
-                include_log=False,
-                include_curves=False,
-                include_balance_curve=False,
-                include_trade_stats=True,
+            svc_info = _service_info_tuple(request)
+            db_ver = ctx.provider.db_version_token()
+
+            def _build() -> dict:
+                payload = ctx.provider.snapshot(
+                    log_lines=0,
+                    window_hours=window_hours,
+                    curve_points=curve_points,
+                    account_id=account_id,
+                    include_details=False,
+                    include_log=False,
+                    include_curves=False,
+                    include_balance_curve=False,
+                    include_trade_stats=True,
+                )
+                payload = _strip_curve_payload(payload)
+                payload["account_id"] = account_id
+                payload["service"] = _service_info_dict(svc_info)
+                return payload
+
+            entry = response_cache.get_or_build(
+                ("account_core", account_id, window_hours, curve_points),
+                version_token=(db_ver, svc_info),
+                ttl_sec=5.0,
+                builder=_encoded_json_builder(_build),
             )
-            payload = _strip_curve_payload(payload)
-            payload["account_id"] = account_id
-            service_state = getattr(request.app.state, "service_state", {}) or {}
-            thread = service_state.get("thread")
-            payload["service"] = {
-                "enabled": bool(service_state.get("enabled", False)),
-                "running": bool(service_state.get("running", False)) and bool(thread and thread.is_alive()),
-                "error": service_state.get("error"),
-            }
-            return _json_or_db_error(payload)
+            return _build_http_response(request, entry)
         except Exception as exc:  # noqa: BLE001
             logger.exception("account core failed for %s", account_id)
             raise HTTPException(status_code=500, detail="account core failed") from exc
@@ -887,7 +1153,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
     ) -> dict:
         include_strategy_curve = curve_type in (None, "strategy", "both")
         include_balance_curve = curve_type in (None, "balance", "both")
-        payload = ctx.provider.cached_snapshot(
+        payload = ctx.provider.snapshot(
             log_lines=0,
             window_hours=window_hours,
             curve_points=curve_points,
@@ -952,22 +1218,30 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
                 target_ids = [aid for aid in requested if not known or aid in known]
             else:
                 target_ids = configured
-            curves = {
-                aid: _build_account_curve_payload(
-                    ctx,
-                    aid,
-                    window_hours=window_hours,
-                    curve_points=curve_points,
-                    curve_type="balance",
-                )
-                for aid in target_ids
-            }
-            if any(isinstance(item, dict) and item.get("db_error") for item in curves.values()):
-                return JSONResponse(
-                    status_code=503,
-                    content={"curves": curves, "db_error": "database error"},
-                )
-            return JSONResponse({"curves": curves})
+            db_ver = ctx.provider.db_version_token()
+
+            def _build() -> Tuple[int, str, bytes]:
+                curves = {
+                    aid: _build_account_curve_payload(
+                        ctx,
+                        aid,
+                        window_hours=window_hours,
+                        curve_points=curve_points,
+                        curve_type="balance",
+                    )
+                    for aid in target_ids
+                }
+                if any(isinstance(item, dict) and item.get("db_error") for item in curves.values()):
+                    return 503, "application/json", _encode_json_bytes({"curves": curves, "db_error": "database error"})
+                return 200, "application/json", _encode_json_bytes({"curves": curves})
+
+            entry = response_cache.get_or_build(
+                ("accounts_curves", tuple(target_ids), window_hours, curve_points),
+                version_token=(db_ver,),
+                ttl_sec=15.0,
+                builder=_build,
+            )
+            return _build_http_response(request, entry)
         except Exception as exc:  # noqa: BLE001
             logger.exception("accounts curves batch failed")
             raise HTTPException(status_code=500, detail="accounts curves batch failed") from exc
@@ -983,14 +1257,22 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
         ctx: DashboardRuntimeContext = request.app.state.ctx
         _require_known_account(ctx, account_id)
         try:
-            payload = _build_account_curve_payload(
-                ctx,
-                account_id,
-                window_hours=window_hours,
-                curve_points=curve_points,
-                curve_type=curve_type,
+            db_ver = ctx.provider.db_version_token()
+            entry = response_cache.get_or_build(
+                ("account_curve", account_id, window_hours, curve_points, curve_type),
+                version_token=(db_ver,),
+                ttl_sec=15.0,
+                builder=_encoded_json_builder(
+                    lambda: _build_account_curve_payload(
+                        ctx,
+                        account_id,
+                        window_hours=window_hours,
+                        curve_points=curve_points,
+                        curve_type=curve_type,
+                    )
+                ),
             )
-            return _json_or_db_error(payload)
+            return _build_http_response(request, entry)
         except Exception as exc:  # noqa: BLE001
             logger.exception("account curve failed for %s", account_id)
             raise HTTPException(status_code=500, detail="account curve failed") from exc
@@ -1004,17 +1286,28 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
         ctx: DashboardRuntimeContext = request.app.state.ctx
         _require_known_account(ctx, account_id)
         try:
-            payload = ctx.provider.cached_snapshot(
-                log_lines=log_lines,
-                window_hours=None,
-                curve_points=100,
-                account_id=account_id,
-                include_details=True,
-                include_log=True,
-                include_curves=False,
+            db_ver = ctx.provider.db_version_token()
+
+            def _build() -> dict:
+                payload = ctx.provider.snapshot(
+                    log_lines=log_lines,
+                    window_hours=None,
+                    curve_points=100,
+                    account_id=account_id,
+                    include_details=True,
+                    include_log=True,
+                    include_curves=False,
+                )
+                payload["account_id"] = account_id
+                return payload
+
+            entry = response_cache.get_or_build(
+                ("account_details", account_id, log_lines),
+                version_token=(db_ver,),
+                ttl_sec=3.0,
+                builder=_encoded_json_builder(_build),
             )
-            payload["account_id"] = account_id
-            return _json_or_db_error(payload)
+            return _build_http_response(request, entry)
         except Exception as exc:  # noqa: BLE001
             logger.exception("account details failed for %s", account_id)
             raise HTTPException(status_code=500, detail="account details failed") from exc

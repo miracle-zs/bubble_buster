@@ -2,6 +2,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import uuid
 import hashlib
 from contextlib import contextmanager
@@ -44,7 +45,28 @@ ACCOUNT_ID_MIGRATION_TABLES = {
     "task_executions",
 }
 SQLITE_BUSY_TIMEOUT_MS = 30000
+SQLITE_CACHE_SIZE_KIB = -32768
+SQLITE_MMAP_SIZE_BYTES = 268435456
 ACTIVE_POSITION_STATUSES = ("PENDING_ENTRY", "PENDING_EXIT_SETUP", "OPEN")
+
+_DB_WRITE_GEN_LOCK = threading.Lock()
+_DB_WRITE_GENERATIONS: Dict[str, int] = {}
+
+
+def bump_db_write_generation(db_path: str) -> int:
+    """Increment the in-process write generation for a SQLite database path."""
+    key = os.path.abspath(str(db_path))
+    with _DB_WRITE_GEN_LOCK:
+        next_gen = _DB_WRITE_GENERATIONS.get(key, 0) + 1
+        _DB_WRITE_GENERATIONS[key] = next_gen
+        return next_gen
+
+
+def get_db_write_generation(db_path: str) -> int:
+    """Return the current in-process write generation for a SQLite database path."""
+    key = os.path.abspath(str(db_path))
+    with _DB_WRITE_GEN_LOCK:
+        return _DB_WRITE_GENERATIONS.get(key, 0)
 
 
 class StateStore:
@@ -66,6 +88,9 @@ class StateStore:
         conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA temp_store = MEMORY")
+        conn.execute(f"PRAGMA cache_size = {SQLITE_CACHE_SIZE_KIB}")
+        conn.execute(f"PRAGMA mmap_size = {SQLITE_MMAP_SIZE_BYTES}")
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -87,7 +112,10 @@ class StateStore:
         standalone_conn = self._connect()
         try:
             yield standalone_conn
+            in_tx = standalone_conn.in_transaction
             standalone_conn.commit()
+            if in_tx:
+                bump_db_write_generation(self.db_path)
         except Exception:
             standalone_conn.rollback()
             raise
@@ -1935,8 +1963,7 @@ class StateStore:
                 "DELETE FROM account_position_state WHERE account_id = ?",
                 (self.account_id,),
             )
-            for row in positions or []:
-                self._upsert_account_position_row(conn, row, captured_at_utc)
+            self._upsert_account_position_rows(conn, positions or [], captured_at_utc)
 
     def upsert_account_position_updates(
         self,
@@ -1947,8 +1974,7 @@ class StateStore:
         """Apply the changed-position subset carried by ACCOUNT_UPDATE."""
         captured_at = captured_at_utc or utc_now_iso()
         with self._connect_ctx() as conn:
-            for row in positions or []:
-                self._upsert_account_position_row(conn, row, captured_at)
+            self._upsert_account_position_rows(conn, positions or [], captured_at)
 
     def apply_account_stream_update(
         self,
@@ -2027,35 +2053,7 @@ class StateStore:
                 ),
             )
 
-    def _upsert_account_position_row(
-        self,
-        conn: sqlite3.Connection,
-        row: Dict[str, Any],
-        captured_at_utc: str,
-    ) -> None:
-        symbol = str(row.get("symbol") or row.get("s") or "").strip().upper()
-        if not symbol:
-            return
-        position_side = str(row.get("positionSide") or row.get("ps") or "BOTH").strip().upper() or "BOTH"
-
-        def number(*keys: str) -> Optional[float]:
-            for key in keys:
-                value = row.get(key)
-                if value is None:
-                    continue
-                try:
-                    return float(value)
-                except (TypeError, ValueError):
-                    continue
-            return None
-
-        position_amt = number("positionAmt", "pa") or 0.0
-        notional = number("notional")
-        mark_price = number("markPrice")
-        if (mark_price is None or mark_price <= 0) and notional is not None and abs(position_amt) > 1e-12:
-            mark_price = abs(notional / position_amt)
-        conn.execute(
-            """
+    _ACCOUNT_POSITION_UPSERT_SQL = """
             INSERT INTO account_position_state (
                 account_id, symbol, position_side, position_amt, entry_price,
                 break_even_price, mark_price, unrealized_pnl, liquidation_price,
@@ -2075,25 +2073,75 @@ class StateStore:
                 initial_margin = COALESCE(excluded.initial_margin, account_position_state.initial_margin),
                 captured_at_utc = excluded.captured_at_utc,
                 raw_json = excluded.raw_json
-            """,
-            (
-                self.account_id,
-                symbol,
-                position_side,
-                float(position_amt),
-                number("entryPrice", "ep"),
-                number("breakEvenPrice", "bep"),
-                mark_price,
-                number("unRealizedProfit", "unrealizedProfit", "up"),
-                number("liquidationPrice"),
-                number("leverage"),
-                notional,
-                number("isolatedMargin", "isolatedWallet", "iw"),
-                number("positionInitialMargin", "initialMargin"),
-                captured_at_utc,
-                json.dumps(row, ensure_ascii=False),
-            ),
+            """
+
+    def _account_position_row_params(
+        self,
+        row: Dict[str, Any],
+        captured_at_utc: str,
+    ) -> Optional[Tuple[Any, ...]]:
+        symbol = str(row.get("symbol") or row.get("s") or "").strip().upper()
+        if not symbol:
+            return None
+        position_side = str(row.get("positionSide") or row.get("ps") or "BOTH").strip().upper() or "BOTH"
+
+        def number(*keys: str) -> Optional[float]:
+            for key in keys:
+                value = row.get(key)
+                if value is None:
+                    continue
+                try:
+                    return float(value)
+                except (TypeError, ValueError):
+                    continue
+            return None
+
+        position_amt = number("positionAmt", "pa") or 0.0
+        notional = number("notional")
+        mark_price = number("markPrice")
+        if (mark_price is None or mark_price <= 0) and notional is not None and abs(position_amt) > 1e-12:
+            mark_price = abs(notional / position_amt)
+        return (
+            self.account_id,
+            symbol,
+            position_side,
+            float(position_amt),
+            number("entryPrice", "ep"),
+            number("breakEvenPrice", "bep"),
+            mark_price,
+            number("unRealizedProfit", "unrealizedProfit", "up"),
+            number("liquidationPrice"),
+            number("leverage"),
+            notional,
+            number("isolatedMargin", "isolatedWallet", "iw"),
+            number("positionInitialMargin", "initialMargin"),
+            captured_at_utc,
+            json.dumps(row, ensure_ascii=False),
         )
+
+    def _upsert_account_position_rows(
+        self,
+        conn: sqlite3.Connection,
+        rows: List[Dict[str, Any]],
+        captured_at_utc: str,
+    ) -> None:
+        batch = []
+        for row in rows:
+            params = self._account_position_row_params(row, captured_at_utc)
+            if params is not None:
+                batch.append(params)
+        if batch:
+            conn.executemany(self._ACCOUNT_POSITION_UPSERT_SQL, batch)
+
+    def _upsert_account_position_row(
+        self,
+        conn: sqlite3.Connection,
+        row: Dict[str, Any],
+        captured_at_utc: str,
+    ) -> None:
+        params = self._account_position_row_params(row, captured_at_utc)
+        if params is not None:
+            conn.execute(self._ACCOUNT_POSITION_UPSERT_SQL, params)
 
     def get_latest_account_state(self) -> Optional[Dict[str, Any]]:
         with self._connect_ctx() as conn:
@@ -2617,6 +2665,34 @@ class StateStore:
                     updated_at_utc = excluded.updated_at_utc
                 """,
                 (day_utc, str(symbol).upper(), float(price), str(source).upper()[:24], utc_now_iso()),
+            )
+
+    def put_daily_open_prices(
+        self,
+        day_utc: str,
+        prices: Dict[str, float],
+        source: str,
+    ) -> None:
+        """Batch-persist daily open prices in a single transaction."""
+        if not prices:
+            return
+        now_iso = utc_now_iso()
+        normalized_source = str(source).upper()[:24]
+        batch = [
+            (day_utc, str(symbol).upper(), float(price), normalized_source, now_iso)
+            for symbol, price in prices.items()
+        ]
+        with self._connect_ctx() as conn:
+            conn.executemany(
+                """
+                INSERT INTO daily_open_prices (day_utc, symbol, open_price, source, updated_at_utc)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(day_utc, symbol) DO UPDATE SET
+                    open_price = excluded.open_price,
+                    source = excluded.source,
+                    updated_at_utc = excluded.updated_at_utc
+                """,
+                batch,
             )
 
     def get_daily_open_prices(self, day_utc: str) -> Dict[str, float]:
