@@ -1,11 +1,12 @@
 """Tests for DashboardDataProvider.cached_snapshot short-TTL cache."""
 
-import sqlite3
+from pathlib import Path
 import time
 import threading
 
 import pytest
 
+from core.state_store import StateStore
 from dashboard_server import DashboardDataProvider
 
 
@@ -18,89 +19,8 @@ def _provider(tmp_path):
     with open(log_file, "w") as f:
         f.write("")
 
-    # Create minimal schema so snapshot() doesn't crash
-    conn = sqlite3.connect(db_path)
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS runs (
-            run_id TEXT PRIMARY KEY,
-            account_id TEXT,
-            trade_day_utc TEXT,
-            started_at_utc TEXT,
-            completed_at_utc TEXT,
-            status TEXT,
-            message TEXT
-        );
-        CREATE TABLE IF NOT EXISTS positions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            run_id TEXT,
-            symbol TEXT,
-            side TEXT,
-            qty REAL,
-            entry_price REAL,
-            liq_price_latest REAL,
-            tp_price REAL,
-            sl_price REAL,
-            tp_order_id TEXT,
-            sl_order_id TEXT,
-            tp_client_order_id TEXT,
-            sl_client_order_id TEXT,
-            opened_at_utc TEXT,
-            expire_at_utc TEXT,
-            status TEXT DEFAULT 'OPEN',
-            last_error TEXT,
-            notional_usdt REAL,
-            close_reason TEXT,
-            closed_at_utc TEXT,
-            close_price REAL,
-            realized_pnl REAL,
-            close_order_id TEXT
-        );
-        CREATE TABLE IF NOT EXISTS order_events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            position_id INTEGER,
-            symbol TEXT,
-            order_id TEXT,
-            client_order_id TEXT,
-            type TEXT,
-            side TEXT,
-            price REAL,
-            qty REAL,
-            status TEXT,
-            event_time_utc TEXT
-        );
-        CREATE TABLE IF NOT EXISTS cashflow_events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            account_id TEXT,
-            event_time_utc TEXT,
-            asset TEXT,
-            amount REAL,
-            income_type TEXT,
-            symbol TEXT,
-            tran_id TEXT,
-            info TEXT,
-            unique_key TEXT
-        );
-        CREATE TABLE IF NOT EXISTS wallet_snapshots (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            account_id TEXT DEFAULT 'default',
-            balance_usdt REAL,
-            captured_at_utc TEXT,
-            error TEXT
-        );
-        CREATE TABLE IF NOT EXISTS exchange_order_states (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            order_id TEXT,
-            client_order_id TEXT,
-            symbol TEXT,
-            status TEXT,
-            filled_qty REAL,
-            avg_price REAL,
-            updated_at_utc TEXT
-        );
-        """
-    )
-    conn.close()
+    schema = Path(__file__).resolve().parents[1] / "schema.sql"
+    StateStore(db_path, schema_path=str(schema)).init_schema()
 
     provider = DashboardDataProvider(
         db_path=db_path,
@@ -109,7 +29,10 @@ def _provider(tmp_path):
         entry_hour=0,
         entry_minute=0,
     )
-    return provider
+    try:
+        yield provider
+    finally:
+        provider.close_read_connections()
 
 
 class TestCachedSnapshot:
@@ -119,6 +42,7 @@ class TestCachedSnapshot:
         """Second call within TTL should return cached data without re-querying."""
         result1 = _provider.cached_snapshot(account_id=None)
         result2 = _provider.cached_snapshot(account_id=None)
+        assert "db_error" not in result1
         assert result1 == result2
 
     def test_cache_returns_deep_copy(self, _provider):

@@ -696,7 +696,10 @@ class DashboardDataProvider:
         return conn
 
     def _open_read_connection(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000)
+        # Each worker owns its reads. The lifespan thread closes them on shutdown.
+        conn = sqlite3.connect(
+            self.db_path, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000, check_same_thread=False
+        )
         conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
         conn.execute("PRAGMA query_only = ON")
         conn.execute("PRAGMA temp_store = MEMORY")
@@ -717,10 +720,7 @@ class DashboardDataProvider:
             conns = list(self._read_conns)
             self._read_conns.clear()
         for conn in conns:
-            try:
-                conn.close()
-            except Exception:  # noqa: BLE001
-                pass
+            conn.close()
         self._read_local = threading.local()
 
     @contextmanager
@@ -735,10 +735,7 @@ class DashboardDataProvider:
         cached_conn: Optional[sqlite3.Connection] = getattr(self._read_local, "conn", None)
         cached_identity: Optional[Tuple[int, int]] = getattr(self._read_local, "identity", None)
         if cached_conn is not None and (identity is None or cached_identity != identity):
-            try:
-                cached_conn.close()
-            except Exception:  # noqa: BLE001
-                pass
+            cached_conn.close()
             with self._read_conns_lock:
                 try:
                     self._read_conns.remove(cached_conn)
@@ -759,10 +756,7 @@ class DashboardDataProvider:
             yield cached_conn
         except sqlite3.Error:
             # Drop potentially broken connection so the next call reopens cleanly.
-            try:
-                cached_conn.close()
-            except Exception:  # noqa: BLE001
-                pass
+            cached_conn.close()
             with self._read_conns_lock:
                 try:
                     self._read_conns.remove(cached_conn)
@@ -2065,8 +2059,8 @@ class DashboardDataProvider:
         account_id: Optional[str],
         include_strategy_curve: bool,
         latest_captured_at_utc: Optional[str],
-    ) -> List[Tuple[int, str, float]]:
-        """Load wallet curve candidates, using pre-aggregated rollups for long windows."""
+    ) -> Tuple[List[Tuple[int, str, float]], bool]:
+        """Return wallet samples and whether intermediate raw rows were omitted."""
         if account_id:
             duration_hours: Optional[float] = window_hours_value
             effective_start_utc = window_start_utc
@@ -2098,7 +2092,7 @@ class DashboardDataProvider:
                 use_four_hour = points_limit <= int(duration_hours)
                 use_hourly = points_limit <= int(duration_hours * 4)
                 if use_four_hour or use_hourly:
-                    can_use_rollup = True
+                    can_use_rollup = not include_strategy_curve or bool(latest_captured_at_utc)
                     if include_strategy_curve and latest_captured_at_utc:
                         try:
                             if window_start_utc:
@@ -2149,13 +2143,13 @@ class DashboardDataProvider:
                                 window_start_utc=window_start_utc,
                             )
                         if candidates is not None:
-                            return candidates
+                            return candidates, True
 
         return self._query_wallet_rows(
             conn=conn,
             window_start_utc=window_start_utc,
             account_id=account_id,
-        )
+        ), False
 
     def get_wallet_snapshot_at_or_after(
         self,
@@ -2531,6 +2525,7 @@ class DashboardDataProvider:
         include_trade_stats: bool = True,
         wallet_as_of_utc: Optional[str] = None,
         all_time_pnl: Optional[Dict[str, float]] = None,
+        from_rollup: bool = False,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         cashflow_rows: List[Dict[str, Any]] = []
         params: List[Any] = []
@@ -2576,6 +2571,20 @@ class DashboardDataProvider:
             # Point PnL uses the previous raw sample, even when it was skipped.
             cum_pnl = equities[idx] - baseline_equity
             prev_cum_pnl = equities[idx - 1] - baseline_equity if idx else 0.0
+            if from_rollup and idx:
+                # Strategy rollups are only used for windows without cashflows.
+                # Seek the raw predecessor only for points actually displayed.
+                sid, ts, _ = wallet_rows[idx]
+                previous = conn.execute(
+                    """
+                    SELECT balance_usdt FROM wallet_snapshots
+                    WHERE account_id = ? AND error IS NULL
+                      AND (captured_at_utc, id) < (?, ?)
+                    ORDER BY captured_at_utc DESC, id DESC LIMIT 1
+                    """,
+                    (account_id, ts, sid),
+                ).fetchone()
+                prev_cum_pnl = float(previous[0]) - baseline_equity
             curve.append(
                 {
                     "t": wallet_rows[idx][1],
@@ -3023,7 +3032,7 @@ class DashboardDataProvider:
                     )
 
                 if include_curves and (include_strategy_curve or include_balance_curve):
-                    wallet_rows = self._load_curve_wallet_rows(
+                    wallet_rows, from_rollup = self._load_curve_wallet_rows(
                         conn=conn,
                         window_hours_value=window_hours_value,
                         window_start_utc=window_start_utc,
@@ -3038,6 +3047,7 @@ class DashboardDataProvider:
                     if include_strategy_curve:
                         strategy_curve, strategy_stats = self._build_strategy_equity_curve(
                             conn=conn,
+                            from_rollup=from_rollup,
                             now_utc=now_utc,
                             wallet_balance_usdt=self._safe_float(data["wallet"].get("balance_usdt")),
                             max_points=points_limit,
@@ -3134,9 +3144,46 @@ class DashboardDataProvider:
             include_balance_curve=include_balance_curve,
             include_trade_stats=include_trade_stats,
         )
+        if data.get("db_error"):
+            return data
         with self._snapshot_cache_lock:
             self._snapshot_cache[cache_key] = (now, data)
         return copy.deepcopy(data)
+
+    def _configured_comparison_accounts(self) -> Optional[List[str]]:
+        if self.equity_comparison_account_ids is not None:
+            ids = self.equity_comparison_account_ids
+            if self.overview_account_ids is not None:
+                ids = ids & self.overview_account_ids
+            return sorted(ids)
+        if self.overview_account_ids is None:
+            return None
+        return sorted(
+            aid for aid in self.overview_account_ids
+            if self.account_modes.get(aid, "full") != "readonly"
+        )
+
+    def comparison_version_token(self, include_events: bool) -> Tuple[object, ...]:
+        """Track append-only wallet history for just the displayed accounts."""
+        accounts = self._configured_comparison_accounts()
+        identity = self._db_file_identity()
+        log = self.log_file_token() if include_events else None
+        if accounts is None or identity is None:
+            return self.db_version_token(), log
+        try:
+            with self._read_conn_ctx() as conn:
+                # One index seek per account, including late/backdated inserts.
+                latest = tuple(
+                    (aid, conn.execute(
+                        "SELECT MAX(id) FROM wallet_snapshots WHERE account_id = ?",
+                        (aid,),
+                    ).fetchone()[0])
+                    for aid in accounts
+                )
+        except sqlite3.Error:
+            # Let the normal payload builder report the database error.
+            return self.db_version_token(), log
+        return identity, latest, log
 
     def cached_accounts_equity_comparison(
         self,
@@ -3144,11 +3191,9 @@ class DashboardDataProvider:
         curve_points: int = 600,
         include_events: bool = True,
     ) -> Dict[str, Any]:
-        """Return equity comparison cached by DB version + short TTL."""
-        version = self.db_version_token()
-        log_token = self.log_file_token() if include_events else (0, 0)
+        """Return equity comparison cached by wallet history and optional events."""
         cache_key = (window_hours, int(curve_points), bool(include_events))
-        full_ver = (version, log_token)
+        full_ver = self.comparison_version_token(include_events)
         now = _time_mod.monotonic()
         with self._comparison_cache_lock:
             entry = self._comparison_cache.get(cache_key)
@@ -3161,6 +3206,8 @@ class DashboardDataProvider:
             curve_points=curve_points,
             include_events=include_events,
         )
+        if data.get("db_error"):
+            return data
         with self._comparison_cache_lock:
             if len(self._comparison_cache) > 32:
                 self._comparison_cache.clear()
@@ -3211,18 +3258,8 @@ class DashboardDataProvider:
 
         try:
             with self._read_conn_ctx() as conn:
-                if self.equity_comparison_account_ids is not None:
-                    configured_ids = self.equity_comparison_account_ids
-                    if self.overview_account_ids is not None:
-                        configured_ids = configured_ids & self.overview_account_ids
-                    account_ids = sorted(configured_ids)
-                elif self.overview_account_ids is not None:
-                    account_ids = sorted(
-                        account_id
-                        for account_id in self.overview_account_ids
-                        if self.account_modes.get(account_id, "full") != "readonly"
-                    )
-                else:
+                account_ids = self._configured_comparison_accounts()
+                if account_ids is None:
                     account_rows = self._query_rows(
                         conn,
                         """

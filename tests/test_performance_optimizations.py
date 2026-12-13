@@ -1,10 +1,13 @@
 """Regression tests for SQLite, rollup, curve, log-tail, and HTTP response optimizations."""
 
 import importlib.util
+import sqlite3
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from core.state_store import StateStore, get_db_write_generation
 from core.wallet_snapshot_rollup import (
@@ -29,6 +32,50 @@ class PerformanceOptimizationTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
+
+    def test_rollup_strategy_pnl_uses_previous_raw_snapshot(self) -> None:
+        base = datetime(2026, 8, 10, tzinfo=timezone.utc)
+        with self.store.unit_of_work():
+            for i in range(26 * 60):
+                self.store.add_wallet_snapshot((base + timedelta(minutes=i)).isoformat(), 100 + i)
+        ensure_wallet_snapshot_rollups_backfilled(self.db_path)
+        provider = DashboardDataProvider(self.db_path, self.log_file, "UTC", 7, 40)
+        try:
+            data = provider.snapshot(account_id="acc01", curve_points=100)
+            curve = data["strategy_equity_curve"]
+            self.assertEqual(curve[-1]["cum_pnl"], 1559.0)
+            self.assertEqual({point["pnl"] for point in curve[1:]}, {1.0})
+        finally:
+            provider.close_read_connections()
+
+    def test_backfill_keeps_concurrent_wallet_insert(self) -> None:
+        self.store.add_wallet_snapshot("2026-08-10T02:10:00+00:00", 100.0)
+        # Inject a separate commit after the first aggregate has been computed.
+        def merge_and_insert(
+            previous: tuple[tuple[int, str, float, int], ...] | None,
+            sample: tuple[int, str, float, int],
+        ) -> tuple[tuple[int, str, float, int], ...]:
+            result = merge_rollup_sample(previous, sample)
+            if merge.call_count == 1:
+                self.store.add_wallet_snapshot("2026-08-10T02:20:00+00:00", 200.0)
+            return result
+
+        with patch("core.wallet_snapshot_rollup.merge_rollup_sample", side_effect=merge_and_insert) as merge:
+            self.assertEqual(ensure_wallet_snapshot_rollups_backfilled(self.db_path), 1)
+        with self.store._connect_ctx() as conn:
+            for load in (load_hourly_wallet_snapshot_candidates, load_four_hour_wallet_snapshot_candidates):
+                rows = load(conn, "acc01", None)
+                assert rows is not None
+                self.assertEqual([row[2] for row in rows], [100.0, 200.0])
+
+    def test_shutdown_closes_worker_read_connection(self) -> None:
+        provider = DashboardDataProvider(self.db_path, self.log_file, "UTC", 7, 40)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(provider.db_version_token).result()
+            conn, = provider._read_conns
+            provider.close_read_connections()
+            with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed"):
+                executor.submit(conn.execute, "SELECT 1").result()
 
     def test_atomic_rollup_upsert_matches_reference_merge(self) -> None:
         """Single-SQL ON CONFLICT rollup merge must match merge_rollup_sample tie-breaking."""
@@ -217,6 +264,16 @@ mode.acc01 = full
             self.assertEqual(r2.headers.get("etag"), etag1)
             self.assertEqual(r2.headers.get("cache-control"), "no-store")
 
+            chart_url = "/api/accounts/equity-comparison?all_time=true&include_events=false"
+            chart_etag = client.get(chart_url).headers["etag"]
+            self.store.scoped("acc02").add_wallet_snapshot(base.isoformat(), 500.0)
+            with patch.object(app.state.ctx.provider, "accounts_equity_comparison", side_effect=AssertionError):
+                unrelated = client.get(
+                    chart_url,
+                    headers={"If-None-Match": chart_etag},
+                )
+                self.assertEqual(unrelated.status_code, 304)
+
             # 3. DB write instantaneously invalidates cached response & ETag
             self.store.add_wallet_snapshot(
                 (base + timedelta(minutes=200)).isoformat(),
@@ -230,6 +287,13 @@ mode.acc01 = full
             self.assertEqual(r3.status_code, 200)
             self.assertNotEqual(r3.headers.get("etag"), etag1)
             self.assertEqual(r3.json()["series"][0]["latest_equity"], 155.5)
+            chart = client.get(chart_url, headers={"If-None-Match": chart_etag})
+            self.assertEqual(chart.status_code, 200)
+            self.assertEqual(chart.json()["series"][0]["latest_equity"], 155.5)
+
+            with patch.object(app.state.ctx.provider, "snapshot", return_value={"db_error": "busy"}):
+                self.assertEqual(client.get("/api/account/acc01/core").status_code, 503)
+            self.assertEqual(client.get("/api/account/acc01/core").status_code, 200)
 
 
 if __name__ == "__main__":

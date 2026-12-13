@@ -678,6 +678,8 @@ class _EncodedResponseCache:
                 gzip_bytes=gzip_bytes,
                 etag=etag,
             )
+            if status_code != 200:
+                return new_entry
             with self._lock:
                 if len(self._entries) >= self._max_entries:
                     # Evict oldest entry
@@ -789,10 +791,7 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             _shutdown_background_service(app_instance)
             response_cache.clear()
             html_cache.clear()
-            try:
-                app_instance.state.ctx.provider.close_read_connections()
-            except Exception:  # noqa: BLE001
-                pass
+            app_instance.state.ctx.provider.close_read_connections()
 
     app = FastAPI(title="Bubble Buster Dashboard", version="1.1.0", lifespan=lifespan)
     app.add_middleware(GZipMiddleware, minimum_size=1024)
@@ -1048,7 +1047,12 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
         ctx: DashboardRuntimeContext = request.app.state.ctx
         try:
             effective_window = None if all_time else window_hours
-            db_ver = ctx.provider.db_version_token()
+            # Event-bearing responses retain the existing short TTL. Logging
+            # the HTTP request itself must not invalidate the next request.
+            db_ver = (
+                ctx.provider.db_version_token() if include_events
+                else ctx.provider.comparison_version_token(False)
+            )
             entry = response_cache.get_or_build(
                 ("equity_comparison", effective_window, curve_points, include_events),
                 version_token=(db_ver,),

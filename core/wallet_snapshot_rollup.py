@@ -282,6 +282,7 @@ def ensure_wallet_snapshot_rollups_backfilled(db_path: str) -> int:
         for account_id in missing_accounts:
             hourly: dict = {}
             four_hour: dict = {}
+            scanned_id = 0
             for snapshot_id, captured_at_utc, balance_usdt in conn.execute(
                 """
                 SELECT id, captured_at_utc, balance_usdt
@@ -292,6 +293,7 @@ def ensure_wallet_snapshot_rollups_backfilled(db_path: str) -> int:
                 (account_id,),
             ):
                 sid = int(snapshot_id)
+                scanned_id = max(scanned_id, sid)
                 ts = str(captured_at_utc)
                 bal = float(balance_usdt)
                 epoch_us = _epoch_microseconds(ts)
@@ -303,7 +305,6 @@ def ensure_wallet_snapshot_rollups_backfilled(db_path: str) -> int:
                 fh_bucket = (epoch_us // four_hour_width_us) * FOUR_HOUR_SECONDS
                 four_hour[fh_bucket] = merge_rollup_sample(four_hour.get(fh_bucket), candidate)
 
-            completed_at_utc = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
             conn.execute("BEGIN IMMEDIATE")
             try:
                 conn.execute(
@@ -326,6 +327,19 @@ def ensure_wallet_snapshot_rollups_backfilled(db_path: str) -> int:
                         ((account_id, b, s) for b, s in four_hour.items()),
                         FOUR_HOUR_SECONDS,
                     )
+                # Writers can append while the historical scan runs. Replay by
+                # insertion ID so late arrivals in older buckets are included.
+                for sid, ts, bal in conn.execute(
+                    """
+                    SELECT id, captured_at_utc, balance_usdt FROM wallet_snapshots
+                    WHERE account_id = ? AND id > ? AND error IS NULL
+                    ORDER BY id
+                    """,
+                    (account_id, scanned_id),
+                ):
+                    for width in (HOUR_SECONDS, FOUR_HOUR_SECONDS):
+                        _upsert_one_rollup(conn, account_id, sid, ts, bal, width)
+                completed_at_utc = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
                 for state_table in (
                     "wallet_snapshot_hourly_rollup_state",
                     "wallet_snapshot_four_hour_rollup_state",
