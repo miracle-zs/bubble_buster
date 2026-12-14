@@ -378,12 +378,15 @@ class Top10ShortStrategy:
                 self.account_id,
                 preclose_structure_recovery,
             )
-        active_wait = self._load_entry_wait_state()
+        active_plan = self.store.get_entry_plan(self.ENTRY_WAIT_LOCK_NAME)
+        active_wait = active_plan["plan_payload"] if active_plan else {}
         active_pending = active_wait.get("pending")
         active_run_id = str(active_wait.get("run_id") or "").strip()
         active_run = self.store.get_run(active_run_id) if active_run_id else None
+        next_wakeup: Optional[datetime] = None
         if (
-            isinstance(active_pending, dict)
+            active_plan is not None
+            and isinstance(active_pending, dict)
             and active_pending
             and active_run is not None
             and str(active_run.status).upper() == "RUNNING"
@@ -391,33 +394,25 @@ class Top10ShortStrategy:
             run_id = active_run_id
             trade_day_utc = str(active_wait.get("trade_day_utc") or trade_day_utc)
             created = False
+            next_wakeup = self._parse_iso_utc(active_plan["next_wakeup_utc"])
+            shared_top_gainers = self._ranking_payload_from_wait_state(active_wait)
+            LOGGER.debug(
+                "Resume persisted bearish-hour entry wait: account=%s run_id=%s pending=%s",
+                self.account_id,
+                run_id,
+                len(active_pending),
+            )
         else:
             run_id, created = self.store.create_run(trade_day_utc, account_id=self.account_id)
-        resumed_wait = False
-        if not created:
+        resumed_wait = next_wakeup is not None
+        if not created and not resumed_wait:
             run_state = self.store.get_run(run_id)
-            wait_state = self._load_entry_wait_state()
             if run_state is not None and str(run_state.status).upper() == "RUNNING":
-                has_persisted_wait = (
-                    str(wait_state.get("run_id") or "") == run_id
-                    and isinstance(wait_state.get("pending"), dict)
-                    and bool(wait_state.get("pending"))
+                LOGGER.warning(
+                    "Resume incomplete RUNNING entry from ranking stage: account=%s run_id=%s",
+                    self.account_id,
+                    run_id,
                 )
-                if has_persisted_wait:
-                    resumed_wait = True
-                    shared_top_gainers = self._ranking_payload_from_wait_state(wait_state)
-                    LOGGER.warning(
-                        "Resume persisted bearish-hour entry wait: account=%s run_id=%s pending=%s",
-                        self.account_id,
-                        run_id,
-                        len(wait_state["pending"]),
-                    )
-                else:
-                    LOGGER.warning(
-                        "Resume incomplete RUNNING entry from ranking stage: account=%s run_id=%s",
-                        self.account_id,
-                        run_id,
-                    )
             else:
                 LOGGER.info("Entry skipped: run already exists for trade_day_utc=%s", trade_day_utc)
                 return {
@@ -509,24 +504,22 @@ class Top10ShortStrategy:
             if resumed_wait:
                 # A first tranche is already an open position, but its persisted
                 # add-on signal must still be evaluated on subsequent scans.
-                pending = self._load_entry_wait_state().get("pending", {})
-                if isinstance(pending, dict):
-                    for item in pending.values():
-                        if isinstance(item, dict) and str(item.get("phase") or self.ENTRY_PHASE_INITIAL).upper() not in {
-                            self.ENTRY_PHASE_INITIAL, self.ENTRY_PHASE_COMPLETE,
-                        }:
-                            candidate_exclusions.discard(str(item.get("symbol") or ""))
+                for item in active_pending.values():
+                    if isinstance(item, dict) and str(item.get("phase") or self.ENTRY_PHASE_INITIAL).upper() not in {
+                        self.ENTRY_PHASE_INITIAL, self.ENTRY_PHASE_COMPLETE,
+                    }:
+                        candidate_exclusions.discard(str(item.get("symbol") or ""))
             candidates, skipped_symbols = MarketRankScanner.select_entry_candidates(
                 ranked=ranked,
                 open_symbols=candidate_exclusions,
                 target_count=self.top_n,
             )
             expected_total_positions = len(set(open_symbols) | {item.symbol for item in candidates})
-            previous_slots = self._load_entry_wait_state().get("sizing_slot_count", 0) if resumed_wait else 0
+            previous_slots = active_wait.get("sizing_slot_count", 0) if resumed_wait else 0
             self._entry_sizing_slot_count = max(self.top_n, expected_total_positions, int(previous_slots or 0))
             expected_total_positions = self._entry_sizing_slot_count
 
-            if len(candidates) < self.top_n:
+            if not resumed_wait and len(candidates) < self.top_n:
                 LOGGER.warning(
                     "Entry candidates are fewer than target: target=%s selected=%s skipped_existing=%s fetched_rank=%s",
                     self.top_n,
@@ -649,10 +642,14 @@ class Top10ShortStrategy:
 
             failed_notional = 0.0
 
-            self._prewarm_entry_candidates(
-                candidates=candidates,
-                target_notional=target_notional,
-            )
+            # Readiness is valid for this scan only. A signal that becomes due
+            # after this check must still use the normal pre-order checks.
+            self._entry_prewarmed_leverage_symbols.clear()
+            if next_wakeup is None or self._utc_now_datetime() >= next_wakeup:
+                self._prewarm_entry_candidates(
+                    candidates=candidates,
+                    target_notional=target_notional,
+                )
 
             if self.entry_initial_delay_sec > 0 and not resumed_wait:
                 LOGGER.info(
@@ -662,8 +659,7 @@ class Top10ShortStrategy:
                 )
                 time.sleep(self.entry_initial_delay_sec)
 
-            wait_state = self._load_entry_wait_state() if resumed_wait else {}
-            persisted_signal_time = str(wait_state.get("signal_base_time_utc") or "").strip()
+            persisted_signal_time = str(active_wait.get("signal_base_time_utc") or "").strip() if resumed_wait else ""
             entry_signal_base_time = (
                 self._parse_iso_utc(persisted_signal_time)
                 if persisted_signal_time
@@ -1233,7 +1229,6 @@ class Top10ShortStrategy:
         symbols = [entry.symbol for entry in candidates]
         reference_prices = {entry.symbol.strip().upper(): entry.last_price for entry in candidates}
         started = time.monotonic()
-        self._entry_prewarmed_leverage_symbols = set()
         try:
             result = prewarm(
                 symbols=symbols,

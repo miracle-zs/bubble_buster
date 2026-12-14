@@ -161,7 +161,10 @@ class TestAccountCoordinator(unittest.TestCase):
         strategy.top_n = 1
         self.coordinator.strategy = strategy
         self.client.get_available_balance.return_value = 500
-        strategy._prewarm_entry_candidates = MagicMock()
+        self.client.prewarm_entry.side_effect = [
+            {"AAAUSDT": {"prewarm_leverage_ready": True}},
+            {"AAAUSDT": {"prewarm_leverage_ready": False}},
+        ]
         strategy._prepare_entry_structure_window = MagicMock(return_value=None)
         strategy._complete_entry_structure_protection = MagicMock(return_value=None)
         strategy._load_short_position = MagicMock(return_value={
@@ -178,6 +181,12 @@ class TestAccountCoordinator(unittest.TestCase):
             first = self.coordinator.step(action="entry", trade_day_utc="2026-10-08", shared_top_gainers=ranking)
         self.assertEqual(first["status"], "WAITING")
         self.assertEqual(self.store.get_run(first["run_id"]).status, "RUNNING")
+        with patch.object(strategy, "_utc_now_datetime", return_value=before + timedelta(minutes=1)):
+            waiting = self.coordinator.step(action="entry", trade_day_utc="2026-10-08", shared_top_gainers=ranking)
+        self.assertEqual(waiting["status"], "WAITING")
+        self.assertEqual(self.client.prewarm_entry.call_count, 1)
+        self.assertFalse(strategy._entry_prewarmed_leverage_symbols)
+        self.client.ensure_isolated_and_leverage.assert_not_called()
         strategy._place_market_short_with_shrink_retry.assert_not_called()
         after = datetime(2026, 10, 8, 1, 0, 2, tzinfo=timezone.utc)
         closed = datetime(2026, 10, 8, 1, tzinfo=timezone.utc)
@@ -187,6 +196,8 @@ class TestAccountCoordinator(unittest.TestCase):
             second = self.coordinator.step(action="entry", trade_day_utc="2026-10-08", shared_top_gainers=ranking)
         self.assertEqual(second["status"], "SUCCESS")
         self.assertEqual(second["opened"], 1)
+        self.assertEqual(self.client.prewarm_entry.call_count, 2)
+        self.client.ensure_isolated_and_leverage.assert_called_once_with("AAAUSDT", strategy.leverage)
         strategy._place_market_short_with_shrink_retry.assert_called_once()
         strategy._place_exit_orders.assert_called_once()
 
@@ -224,6 +235,11 @@ class TestAccountCoordinator(unittest.TestCase):
             self.assertEqual(self.coordinator.step(action="entry", trade_day_utc="2026-10-08", shared_top_gainers=ranking)["status"], "WAITING")
         self.assertEqual(advance(1, 10, 9)["status"], "WAITING")
         self.assertEqual(strategy._place_market_short_with_shrink_retry.call_count, 1)
+        prewarms = strategy._prewarm_entry_candidates.call_count
+        with patch.object(strategy, "_utc_now_datetime", return_value=datetime(2026, 10, 8, 1, 15, tzinfo=timezone.utc)):
+            waiting = self.coordinator.step(action="entry", trade_day_utc="2026-10-08", shared_top_gainers=ranking)
+        self.assertEqual(waiting["status"], "WAITING")
+        self.assertEqual(strategy._prewarm_entry_candidates.call_count, prewarms)
         self.assertEqual(advance(2, 9, 10)["status"], "WAITING")
         self.assertEqual(strategy._place_market_short_with_shrink_retry.call_count, 1)
         result = advance(3, 10, 9)
@@ -465,6 +481,7 @@ class TestAccountCoordinator(unittest.TestCase):
         strategy = StrategyRebalanceTest()._build_strategy(self.client, self.store)
         strategy.top_n = 10
         strategy.entry_wait_bearish_hour_enabled = True
+        strategy.entry_preclose_sec = 5
         strategy._prewarm_entry_candidates = MagicMock()
         strategy._get_all_position_risks = MagicMock(return_value=[])
         strategy._compute_account_equity_usdt = MagicMock(return_value=300)
@@ -477,9 +494,20 @@ class TestAccountCoordinator(unittest.TestCase):
         plan = strategy._load_entry_wait_state()
         self.assertEqual(plan["sizing_slot_count"], 10)
         strategy.top_n = 1  # Even a smaller resumed candidate/config set retains its original slots.
+        strategy._compute_account_equity_usdt.reset_mock()
         with patch.object(strategy, "_utc_now_datetime", return_value=datetime(2026, 10, 8, 0, 45, tzinfo=timezone.utc)):
             result = strategy.run_entry(trade_day_utc="2026-10-08", shared_top_gainers=ranking)
         self.assertEqual(result["status"], "WAITING")
+        strategy._compute_account_equity_usdt.assert_called_once()
+        self.assertEqual(strategy._entry_sizing_slot_count, 10)
+        strategy._prewarm_entry_candidates.assert_called_once()
+        preclose = datetime(2026, 10, 8, 0, 59, 55, tzinfo=timezone.utc)
+        with patch.object(strategy, "_utc_now_datetime", return_value=preclose), patch.object(
+            strategy, "_fetch_hour_candles_parallel", return_value={0: (10.0, 11.0, preclose)},
+        ):
+            result = strategy.run_entry(trade_day_utc="2026-10-08", shared_top_gainers=ranking)
+        self.assertEqual(result["status"], "WAITING")
+        self.assertEqual(strategy._prewarm_entry_candidates.call_count, 2)
         self.assertAlmostEqual(strategy._prewarm_entry_candidates.call_args.kwargs["target_notional"], 54)
 
     def test_entry_without_shared_ranking_loads_real_ranker(self):
