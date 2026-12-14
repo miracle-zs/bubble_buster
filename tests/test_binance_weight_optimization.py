@@ -165,6 +165,44 @@ class BinanceWeightOptimizationTest(unittest.TestCase):
         risk = cached.position_risk_by_symbol()["S00USDT"]
         self.assertEqual(float(risk["liquidationPrice"]), 145.0)
 
+    def test_startup_priority_timeout_still_runs_full_verification(self) -> None:
+        client = MagicMock(base_url="https://example.test")
+        client.background_requests.side_effect = lambda: nullcontext()
+        client.get_account.return_value = self._account_payload(position_count=0)
+        scanned = Event()
+        client.get_open_orders.side_effect = lambda: scanned.set() or []
+        stream = BinanceUserStreamState(
+            client=client, store=self.store, account_id="acc01",
+            snapshot_provider=AccountSnapshotProvider(
+                client=client, store=self.store, account_id="acc01",
+            ),
+            verify_wait_timeout_sec=1.0,
+        )
+        with patch.object(stream, "_stream_loop"), self.assertLogs("infra.binance_user_stream", "WARNING"):
+            stream.start(verify_after=(lambda: False,))
+            try:
+                self.assertTrue(scanned.wait(3))
+            finally:
+                stream.stop()
+        client.get_open_orders.assert_called_once_with()
+        self.assertTrue(stream.is_certain())
+        self.assertFalse(stream.entry_allowed())
+
+    def test_shutdown_interrupts_startup_priority_wait(self) -> None:
+        stream = BinanceUserStreamState(
+            client=MagicMock(base_url="https://example.test"), store=self.store,
+            snapshot_provider=MagicMock(), account_id="acc01",
+        )
+        waiting = Event()
+        with patch.object(stream, "_stream_loop"), patch.object(stream, "verify_rest") as verify:
+            stream.start(verify_after=(lambda: waiting.set() or False,))
+            thread = stream._verify_thread
+            assert thread is not None
+            self.assertTrue(waiting.wait(2))
+            stream.stop(timeout_sec=1)
+            self.assertFalse(thread.is_alive())
+            verify.assert_not_called()
+
     def test_periodic_empty_account_verification_skips_risk_and_order_scans(self) -> None:
         client = MagicMock()
         client.base_url = "https://fapi.binance.com"

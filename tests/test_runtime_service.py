@@ -8,6 +8,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from core.runtime_service import ServiceRuntimeConfig, StrategyRuntimeService
+from infra.binance_user_stream import BinanceUserStreamState
 
 
 class CoordinatorStub:
@@ -635,6 +636,43 @@ class RuntimeServiceTest(unittest.TestCase):
         service.run_cycle(now_local=due, now_monotonic=30.0)
 
         self.assertEqual(manager.cleanup_orphan_exit_orders_once_per_day.call_count, 2)
+
+    def test_readonly_stream_connects_but_waits_for_both_trading_modes_to_verify(self):
+        service, _, _, _ = self._create_service(loop_sleep_sec=0.2)
+        live, protection = MagicMock(), MagicMock()
+        live_ready, protection_ready = Event(), Event()
+        live.is_certain.side_effect = live_ready.is_set
+        protection.is_certain.side_effect = protection_ready.is_set
+        readonly = BinanceUserStreamState(
+            account_id="viewer", client=MagicMock(base_url="https://example.test"),
+            store=MagicMock(), snapshot_provider=MagicMock(),
+        )
+        service.account_runtimes = {
+            "viewer": {"mode": "readonly", "user_stream": readonly},
+            "trader": {"mode": "full", "user_stream": live},
+            "protection": {"mode": "loss_cut_only", "user_stream": protection},
+        }
+        connected, scheduled, verified, stop = Event(), Event(), Event(), Event()
+        with patch.object(readonly, "_stream_loop", side_effect=connected.set), patch.object(
+            readonly, "verify_rest", side_effect=lambda **kwargs: verified.set()
+        ) as verify, patch.object(service, "run_cycle", side_effect=scheduled.set):
+            worker = Thread(target=service.run_forever, args=(stop,), daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(connected.wait(2))
+                self.assertTrue(scheduled.wait(2))
+                self.assertTrue(_wait_until(lambda: live.is_certain.called or verified.is_set()))
+                self.assertFalse(verified.is_set())
+                live_ready.set()
+                self.assertTrue(_wait_until(lambda: protection.is_certain.called))
+                self.assertFalse(verified.is_set())
+                protection_ready.set()
+                self.assertTrue(verified.wait(2))
+                verify.assert_called_once_with(full_order_scan=True, force_account_snapshot=False)
+            finally:
+                stop.set()
+                worker.join(2)
+            self.assertFalse(worker.is_alive())
 
     def test_run_forever_can_stop_via_event(self):
         service, _, manager, _ = self._create_service(

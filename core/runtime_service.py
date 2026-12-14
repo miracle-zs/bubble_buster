@@ -1639,15 +1639,26 @@ class StrategyRuntimeService:
     def run_forever(self, stop_event: Optional[threading.Event] = None) -> None:
         stopper = stop_event or threading.Event()
         market_streams: Dict[int, Any] = {}
+        # All clients share one REST budget. A full open-order scan consumes
+        # 80 weight, so let accounts that manage positions reconcile first.
+        trading_checks = tuple(
+            check
+            for ctx in self.account_runtimes.values()
+            if str(ctx.get("mode", "full")).strip().lower() in {"full", "loss_cut_only"}
+            if callable(check := getattr(ctx.get("user_stream"), "is_certain", None))
+        )
         for aid, ctx in self.account_runtimes.items():
             market_stream = ctx.get("market_data_stream")
             if market_stream is not None:
                 market_streams[id(market_stream)] = market_stream
-            user_stream = ctx.get("user_stream")
-            if user_stream is None or not hasattr(user_stream, "start"):
+            start_stream = getattr(ctx.get("user_stream"), "start", None)
+            if not callable(start_stream):
                 continue
             try:
-                user_stream.start()  # type: ignore[attr-defined]
+                if trading_checks and str(ctx.get("mode", "full")).strip().lower() == "readonly":
+                    start_stream(verify_after=trading_checks)
+                else:
+                    start_stream()
             except Exception as exc:  # noqa: BLE001
                 LOGGER.warning("failed to start user stream account=%s: %s", aid, exc)
         for market_stream in market_streams.values():

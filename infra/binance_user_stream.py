@@ -7,7 +7,7 @@ import logging
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 from urllib.parse import urlparse
 
 from infra.binance_futures_client import (
@@ -80,7 +80,7 @@ class BinanceUserStreamState:
         # public market streams: /private/ws/<listenKey>.
         return "wss://fstream.binance.com/private/ws"
 
-    def start(self) -> None:
+    def start(self, *, verify_after: tuple[Callable[[], bool], ...] = ()) -> None:
         if self._stream_thread is not None and self._stream_thread.is_alive():
             return
         self._stop_event.clear()
@@ -91,6 +91,7 @@ class BinanceUserStreamState:
         )
         self._verify_thread = threading.Thread(
             target=self._verify_loop,
+            args=(verify_after,),
             name=f"binance-user-verify-{self.account_id}",
             daemon=True,
         )
@@ -448,7 +449,21 @@ class BinanceUserStreamState:
             "commissionAsset": order.get("commissionAsset") or order.get("N"),
         }
 
-    def _verify_loop(self) -> None:
+    def _verify_loop(self, verify_after: tuple[Callable[[], bool], ...] = ()) -> None:
+        # Only delay the first background scan. WebSocket events, reconnects
+        # and the scheduler continue while trading accounts verify their state.
+        deadline = time.monotonic() + self.verify_wait_timeout_sec
+        while not all(ready() for ready in verify_after):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                LOGGER.warning(
+                    "Starting REST verification after priority wait expired account=%s",
+                    self.account_id,
+                )
+                break
+            if self._stop_event.wait(min(0.1, remaining)):
+                return
+
         while not self._stop_event.is_set():
             with self._lock:
                 was_certain = self._certain
