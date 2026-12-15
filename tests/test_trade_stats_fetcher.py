@@ -297,3 +297,103 @@ def test_refresh_failure_keeps_last_good_stats() -> None:
         assert fetcher.refresh_stats(account_id="readonly01", lookback_days=30) == stats
         assert fetcher.refresh_stats(account_id="readonly01", lookback_days=30) == stats
         assert fetcher.get_cached_stats(account_id="readonly01", lookback_days=30) == stats
+
+
+def test_backfill_advances_start_time_when_client_ignores_page() -> None:
+    """Simulate real Binance /fapi/v1/income which ignores `page` when startTime is set."""
+    now_ms = int(time.time() * 1000)
+    base_ms = now_ms - 5 * 24 * 3600 * 1000
+    # 2,500 records spaced 10 seconds apart (~7 hours), > 2 full pages
+    all_records = []
+    for i in range(2500):
+        ts = base_ms + i * 10_000
+        if i % 500 == 0:
+            all_records.append(_income_record(i, 5.0, "REALIZED_PNL", time_ms=ts))
+        else:
+            all_records.append(_income_record(i, -0.01, "FUNDING_FEE", time_ms=ts))
+
+    class TimeWindowOnlyClient:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+            self.trade_calls: list[dict] = []
+
+        def get_income_history(self, **params):
+            self.calls.append(dict(params))
+            s = int(params["start_time"])
+            e = int(params["end_time"])
+            # Ignore `page` completely, just like Binance /fapi/v1/income
+            return [r for r in all_records if s <= int(r["time"]) <= e][: int(params["limit"])]
+
+        def get_user_trades(self, **params):
+            self.trade_calls.append(dict(params))
+            return [
+                {
+                    "symbol": r["symbol"],
+                    "id": int(r["tradeId"]),
+                    "orderId": 9000 + int(r["tradeId"]),
+                    "realizedPnl": r["income"],
+                    "time": r["time"],
+                }
+                for r in all_records
+                if r["incomeType"] == "REALIZED_PNL"
+                and int(params["start_time"]) <= int(r["time"]) <= int(params["end_time"])
+            ]
+
+    client = TimeWindowOnlyClient()
+    with tempfile.TemporaryDirectory() as td:
+        store = _make_store(td, "readonly03")
+        fetcher = TradeStatsFetcher(client=client, store=store)
+        stats = fetcher.refresh_stats(account_id="readonly03", lookback_days=30)
+
+        assert stats is not None
+        assert stats.total_trades == 5
+        assert stats.total_realized_pnl == 25.0
+        assert len(client.calls) <= 5
+        # Verify cold-start hydration from store works on a fresh TradeStatsFetcher instance
+        fetcher2 = TradeStatsFetcher(client=client, store=store)
+        hydrated = fetcher2.get_cached_stats(account_id="readonly03", lookback_days=30)
+        assert hydrated is not None
+        assert hydrated.total_trades == 5
+        assert hydrated.total_realized_pnl == 25.0
+
+
+def test_incremental_drain_advances_start_time_when_client_ignores_page() -> None:
+    """When bootstrapped=True hits 1000 rows and page=2 repeats page=1, advance startTime."""
+    now_ms = int(time.time() * 1000)
+    t0 = now_ms - 60_000
+    records = [
+        _income_record(i, -0.01, "FUNDING_FEE", time_ms=t0 + i * 10)
+        for i in range(1200)
+    ]
+
+    class TimeWindowOnlyClient:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+            self.trade_calls: list[dict] = []
+
+        def get_income_history(self, **params):
+            self.calls.append(dict(params))
+            s = int(params["start_time"])
+            e = int(params["end_time"])
+            return [r for r in records if s <= int(r["time"]) <= e][: int(params["limit"])]
+
+        def get_user_trades(self, **params):
+            self.trade_calls.append(dict(params))
+            return []
+
+    client = TimeWindowOnlyClient()
+    with tempfile.TemporaryDirectory() as td:
+        store = _make_store(td, "readonly03")
+        store.save_cursor_state(
+            "readonly_trade_stats_cursor_v2",
+            {"bootstrapped": True, "income_cursor_ms": t0},
+        )
+        fetcher = TradeStatsFetcher(client=client, store=store)
+        first = fetcher._sync_incremental(lookback_days=30)
+        second = fetcher._sync_incremental(lookback_days=30)
+
+        assert first["income_inserted"] == 1000
+        assert second["income_inserted"] == 200
+        state = store.get_cursor_state("readonly_trade_stats_cursor_v2")
+        assert state is not None
+        assert state["income_draining_full_page"] is False

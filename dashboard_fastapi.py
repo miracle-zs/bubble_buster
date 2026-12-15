@@ -103,10 +103,19 @@ class TradeStatsBackgroundRefresher:
         ordered_accounts = sorted(self.fetchers)
         started_at = time.monotonic()
         spread = self.refresh_interval_sec / max(1, len(ordered_accounts))
-        next_refresh_at = {
-            account_id: started_at + (index * spread)
-            for index, account_id in enumerate(ordered_accounts)
-        }
+        next_refresh_at = {}
+        for index, account_id in enumerate(ordered_accounts):
+            fetcher = self.fetchers[account_id]
+            getter = getattr(fetcher, "get_cached_stats", None)
+            has_cached = False
+            if callable(getter):
+                try:
+                    has_cached = getter(account_id=account_id, lookback_days=self.lookback_days) is not None
+                except Exception:  # noqa: BLE001
+                    has_cached = False
+            # Prioritise accounts with no persisted/cached stats yet so initial
+            # backfills start right away instead of waiting up to a full cycle.
+            next_refresh_at[account_id] = started_at + (index * spread if has_cached else 0.0)
         while not self._stop_event.is_set():
             did_refresh = False
             now = time.monotonic()

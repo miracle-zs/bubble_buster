@@ -150,6 +150,27 @@ class WalletSnapshotSampler:
                 page=page,
                 limit=1000,
             )
+            prev_fp = cursor_state.get("drain_fingerprint")
+            cur_fp = self._income_fingerprint(rows)
+            if (
+                draining_full_page
+                and page > 1
+                and prev_fp is not None
+                and cur_fp is not None
+                and list(cur_fp) == list(prev_fp)
+            ):
+                # Binance /fapi/v1/income ignores `page`; advance startTime instead.
+                max_t = max((int(r.get("time") or 0) for r in rows), default=start_ms)
+                start_ms = max_t if max_t > start_ms else start_ms + 1
+                page = 1
+                rows = self.client.get_income_history(
+                    income_type=None,
+                    start_time=start_ms,
+                    end_time=end_ms,
+                    page=1,
+                    limit=1000,
+                )
+                cur_fp = self._income_fingerprint(rows)
         rows_sorted = sorted(rows or [], key=lambda x: int(x.get("time") or 0))
         for row in rows_sorted:
             income_type = str(row.get("incomeType", "")).upper().strip()
@@ -179,8 +200,7 @@ class WalletSnapshotSampler:
 
         # A short page proves the fixed interval was fully observed.  For a full
         # page, persist both interval and next page so the following minute can
-        # continue without a second request now.  A page cursor also avoids
-        # dropping records when more than 1000 events share one millisecond.
+        # continue without a second request now.
         full_page = len(rows_sorted) >= 1000
         previous_cursor_ms = int(cursor_state.get("cursor_ms") or 0)
         cursor_ms = end_ms if not full_page else previous_cursor_ms
@@ -192,6 +212,7 @@ class WalletSnapshotSampler:
                 "drain_start_ms": int(start_ms) if full_page else None,
                 "drain_end_ms": int(end_ms) if full_page else None,
                 "drain_page": int(page + 1) if full_page else None,
+                "drain_fingerprint": list(cur_fp) if (full_page and cur_fp is not None) else None,
                 "last_request_start_ms": int(start_ms),
                 "last_request_end_ms": int(end_ms),
                 "last_request_page": int(page),
@@ -200,6 +221,22 @@ class WalletSnapshotSampler:
             },
         )
         return inserted
+
+    @staticmethod
+    def _income_fingerprint(rows: Optional[List[Dict[str, object]]]) -> Optional[tuple]:
+        if not rows:
+            return None
+        first = rows[0]
+        last = rows[-1]
+        return (
+            len(rows),
+            first.get("tranId"),
+            first.get("time"),
+            first.get("incomeType"),
+            last.get("tranId"),
+            last.get("time"),
+            last.get("incomeType"),
+        )
 
     def _resolve_cashflow_start_ms(self) -> int:
         cursor_state = self.store.get_cursor_state("cashflow_income_cursor_v2") or {}
